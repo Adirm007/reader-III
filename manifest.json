@@ -1,0 +1,12 @@
+{
+  "display_name": "Reader-III · 夜梦",
+  "loading_order": 90,
+  "requires": [],
+  "optional": [],
+  "generate_interceptor": "readerIIISkillInterceptor",
+  "js": "index.js?v=1.0.0-alpha.1",
+  "author": "Adirm007",
+  "version": "1.0.0-alpha.1",
+  "homePage": "https://github.com/Adirm007/reader-III",
+  "auto_update": false
+}

@@ -1,0 +1,68 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-lore-template",
+  "title": "探针·模板建档",
+  "version": "1",
+  "models": {
+    "main": {
+      "follow": "agent"
+    }
+  },
+  "actions": [
+    {
+      "id": "make",
+      "label": "建档",
+      "steps": [
+        {
+          "id": "gen",
+          "type": "llm",
+          "model": "main",
+          "system": [
+            "测试·模板建档"
+          ],
+          "user": [
+            "${input.name}"
+          ]
+        },
+        {
+          "id": "entry",
+          "type": "worldbook",
+          "policy": "auto",
+          "templateId": "reader-default-generic-character",
+          "book": "设定集",
+          "key": "${input.name}",
+          "name": "${input.name}",
+          "reply": "${steps.gen}"
+        }
+      ]
+    },
+    {
+      "id": "off",
+      "label": "停用",
+      "steps": [
+        {
+          "id": "triage",
+          "type": "worldbook",
+          "op": "disable",
+          "policy": "auto",
+          "book": "设定集",
+          "key": "all"
+        }
+      ]
+    },
+    {
+      "id": "on",
+      "label": "恢复",
+      "steps": [
+        {
+          "id": "restore",
+          "type": "worldbook",
+          "op": "restore",
+          "policy": "auto",
+          "book": "设定集",
+          "key": "all"
+        }
+      ]
+    }
+  ]
+}

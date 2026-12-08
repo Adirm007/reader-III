@@ -1,0 +1,77 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-reroll",
+  "title": "探针·质检",
+  "version": "1",
+  "models": {
+    "main": {
+      "follow": "agent"
+    }
+  },
+  "hooks": [
+    {
+      "id": "check",
+      "on": "after_reply",
+      "mode": "blocking",
+      "timeoutMs": 5000,
+      "steps": [
+        {
+          "id": "floor",
+          "type": "collect",
+          "select": "trigger"
+        },
+        {
+          "id": "judge",
+          "type": "llm",
+          "model": "main",
+          "system": [
+            "测试·质检"
+          ],
+          "user": [
+            "${steps.floor.text}"
+          ],
+          "output": {
+            "format": "json",
+            "schema": {
+              "type": "object",
+              "required": [
+                "ok"
+              ],
+              "properties": {
+                "ok": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "gate",
+          "type": "branch",
+          "if": "!steps.judge.ok",
+          "then": [
+            {
+              "id": "cmd",
+              "type": "slash",
+              "command": "/echo 测试·重掷 ${trigger.floor}"
+            },
+            {
+              "id": "say",
+              "type": "notify",
+              "target": "toast",
+              "text": "第 ${trigger.floor} 楼未通过"
+            },
+            {
+              "id": "tell",
+              "type": "emit",
+              "event": "probe-reroll",
+              "data": {
+                "floor": "${trigger.floor}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

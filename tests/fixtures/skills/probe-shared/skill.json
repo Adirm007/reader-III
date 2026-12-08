@@ -1,0 +1,28 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-shared",
+  "title": "探针·共享",
+  "version": "1",
+  "scope": "global",
+  "actions": [
+    {
+      "id": "bump",
+      "label": "计数",
+      "steps": [
+        {
+          "id": "n",
+          "type": "set",
+          "path": "state.count",
+          "value": "${(state.count ?? 0) + 1}"
+        },
+        {
+          "id": "mine",
+          "type": "write",
+          "path": "${storage.card}/seen.txt",
+          "mode": "append",
+          "text": "${card.name};"
+        }
+      ]
+    }
+  ]
+}

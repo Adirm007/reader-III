@@ -1,0 +1,70 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-lore",
+  "title": "探针·建档",
+  "version": "1",
+  "models": {
+    "main": {
+      "follow": "agent"
+    }
+  },
+  "hooks": [
+    {
+      "id": "scan",
+      "on": "after_reply",
+      "mode": "background",
+      "steps": [
+        {
+          "id": "floor",
+          "type": "collect",
+          "select": "trigger"
+        },
+        {
+          "id": "ask",
+          "type": "llm",
+          "model": "main",
+          "system": [
+            "测试·建档"
+          ],
+          "user": [
+            "${steps.floor.text}"
+          ],
+          "output": {
+            "format": "json",
+            "schema": {
+              "type": "object",
+              "required": [
+                "places"
+              ]
+            }
+          }
+        },
+        {
+          "id": "each",
+          "type": "each",
+          "over": "steps.ask.places",
+          "as": "place",
+          "steps": [
+            {
+              "id": "entry",
+              "type": "worldbook",
+              "policy": "preview",
+              "book": "设定集",
+              "key": "${place.name}",
+              "name": "${place.name}",
+              "content": "${place.text}",
+              "meta": {
+                "strategy": {
+                  "type": "selective",
+                  "keys": [
+                    "${place.name}"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

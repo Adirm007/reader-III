@@ -1,0 +1,29 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-input",
+  "title": "探针·改写",
+  "version": "1",
+  "settings": [
+    {
+      "key": "prefix",
+      "type": "text",
+      "label": "前缀",
+      "default": "测试·前缀："
+    }
+  ],
+  "hooks": [
+    {
+      "id": "rewrite",
+      "on": "user_message",
+      "mode": "blocking",
+      "when": "clip(trigger.userInput, len(settings.prefix)) != settings.prefix",
+      "steps": [
+        {
+          "id": "put",
+          "type": "edit_input",
+          "text": "${settings.prefix}${trigger.userInput}"
+        }
+      ]
+    }
+  ]
+}

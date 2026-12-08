@@ -1,0 +1,50 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-research",
+  "title": "探针·检索",
+  "version": "1",
+  "models": {
+    "main": {
+      "follow": "agent"
+    }
+  },
+  "actions": [
+    {
+      "id": "dig",
+      "label": "检索",
+      "steps": [
+        {
+          "id": "work",
+          "type": "agent",
+          "model": "main",
+          "tools": "readonly",
+          "maxRounds": 6,
+          "workspace": [
+            "notes"
+          ],
+          "system": [
+            "测试·检索·系统"
+          ],
+          "user": [
+            "${input.question}"
+          ],
+          "output": {
+            "format": "tags",
+            "names": [
+              "answer"
+            ],
+            "required": [
+              "answer"
+            ]
+          }
+        },
+        {
+          "id": "save",
+          "type": "write",
+          "path": "${storage.chat}/answer.md",
+          "text": "${steps.work.answer}"
+        }
+      ]
+    }
+  ]
+}

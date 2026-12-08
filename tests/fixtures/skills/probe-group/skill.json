@@ -1,0 +1,47 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-group",
+  "title": "探针·群聊",
+  "version": "1",
+  "hooks": [
+    {
+      "id": "round",
+      "on": "after_reply",
+      "mode": "background",
+      "per": "round",
+      "debounceMs": 30,
+      "steps": [
+        {
+          "id": "w",
+          "type": "write",
+          "path": "${storage.chat}/rounds.jsonl",
+          "mode": "jsonl",
+          "value": {
+            "round": "${trigger.round}",
+            "speaker": "${trigger.speaker}",
+            "floor": "${trigger.floor}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "each",
+      "on": "after_reply",
+      "mode": "background",
+      "per": "message",
+      "concurrency": "queue",
+      "steps": [
+        {
+          "id": "w",
+          "type": "write",
+          "path": "${storage.chat}/messages.jsonl",
+          "mode": "jsonl",
+          "value": {
+            "speaker": "${trigger.speaker}",
+            "floor": "${trigger.floor}"
+          }
+        }
+      ]
+    }
+  ]
+}

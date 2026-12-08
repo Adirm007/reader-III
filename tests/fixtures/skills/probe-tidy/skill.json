@@ -1,0 +1,51 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-tidy",
+  "title": "探针·整理",
+  "version": "1",
+  "hooks": [
+    {
+      "id": "tidy",
+      "on": "schedule",
+      "intervalMs": 40,
+      "when": "files.exists(storage.chat + '/log.jsonl')",
+      "steps": [
+        {
+          "id": "raw",
+          "type": "read",
+          "path": "${storage.chat}/log.jsonl"
+        },
+        {
+          "id": "uniq",
+          "type": "script",
+          "file": "scripts/uniq.js",
+          "input": {
+            "text": "${steps.raw.text}"
+          }
+        },
+        {
+          "id": "w",
+          "type": "write",
+          "when": "steps.uniq.changed",
+          "path": "${storage.chat}/log.jsonl",
+          "text": "${steps.uniq.text}"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "add",
+      "label": "记一笔",
+      "steps": [
+        {
+          "id": "w",
+          "type": "write",
+          "path": "${storage.chat}/log.jsonl",
+          "mode": "jsonl",
+          "value": "${input}"
+        }
+      ]
+    }
+  ]
+}

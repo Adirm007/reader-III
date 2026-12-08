@@ -1,0 +1,43 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-combo-a",
+  "title": "探针·甲",
+  "version": "1",
+  "actions": [
+    {
+      "id": "go",
+      "label": "组合",
+      "steps": [
+        {
+          "id": "ask",
+          "type": "call",
+          "skill": "probe-combo-b",
+          "export": "shape",
+          "input": {
+            "word": "${input.word}"
+          }
+        },
+        {
+          "id": "tell",
+          "type": "emit",
+          "event": "probe-combo",
+          "data": {
+            "text": "${steps.ask}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "loop",
+      "label": "自调",
+      "steps": [
+        {
+          "id": "again",
+          "type": "call",
+          "skill": "probe-combo-a",
+          "action": "loop"
+        }
+      ]
+    }
+  ]
+}

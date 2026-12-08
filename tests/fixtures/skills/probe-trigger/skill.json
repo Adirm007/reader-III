@@ -1,0 +1,56 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-trigger",
+  "title": "探针·外部",
+  "version": "1",
+  "hooks": [
+    {
+      "id": "tick",
+      "on": "schedule",
+      "per": "round",
+      "every": 3,
+      "steps": [
+        {
+          "id": "w",
+          "type": "write",
+          "path": "${storage.chat}/ticks.jsonl",
+          "mode": "jsonl",
+          "value": {
+            "round": "${trigger.round}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "page",
+      "on": "event",
+      "event": "probe-ping",
+      "steps": [
+        {
+          "id": "w",
+          "type": "write",
+          "path": "${storage.chat}/events.jsonl",
+          "mode": "jsonl",
+          "value": "${trigger.data}"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "ping",
+      "label": "打点",
+      "steps": [
+        {
+          "id": "w",
+          "type": "write",
+          "path": "${storage.chat}/pings.jsonl",
+          "mode": "jsonl",
+          "value": {
+            "input": "${input}"
+          }
+        }
+      ]
+    }
+  ]
+}

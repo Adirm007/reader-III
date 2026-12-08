@@ -1,0 +1,2582 @@
+{
+ "note": "回归样本：Reader-II 语义适配发出的真实 JSON Schema（Vertex AI / Gemini 曾因其中的整数 enum 回 400）。Reader-III 没有语义适配，这里只当作 schema 方言收窄的测试数据。",
+ "ref": "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D",
+ "slots": {
+  "characters": {
+   "name": "reader_mapping_characters",
+   "description": "Reader-II characters 容器映射",
+   "value": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "version",
+     "slot",
+     "rootRef",
+     "containerKind",
+     "name",
+     "fields"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "characters"
+      ]
+     },
+     "rootRef": {
+      "type": "string",
+      "enum": [
+       "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+      ]
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "favor"
+      ],
+      "properties": {
+       "favor": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         },
+         "transform": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "type"
+          ],
+          "properties": {
+           "type": {
+            "type": "string",
+            "enum": [
+             "identity",
+             "linear",
+             "enum"
+            ]
+           },
+           "scale": {
+            "type": "number"
+           },
+           "offset": {
+            "type": "number"
+           },
+           "values": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+             "type": "number",
+             "minimum": 0,
+             "maximum": 100
+            }
+           }
+          }
+         }
+        }
+       },
+       "present": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "identity": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "tasks": {
+   "name": "reader_mapping_tasks",
+   "description": "Reader-II tasks 容器映射",
+   "value": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "version",
+     "slot",
+     "rootRef",
+     "containerKind",
+     "name",
+     "fields"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "tasks"
+      ]
+     },
+     "rootRef": {
+      "type": "string",
+      "enum": [
+       "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+      ]
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {}
+     }
+    }
+   }
+  },
+  "skills": {
+   "name": "reader_mapping_skills",
+   "description": "Reader-II skills 容器映射",
+   "value": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "version",
+     "slot",
+     "rootRef",
+     "containerKind",
+     "name",
+     "fields"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "skills"
+      ]
+     },
+     "rootRef": {
+      "type": "string",
+      "enum": [
+       "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+      ]
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {}
+     }
+    }
+   }
+  },
+  "statuses": {
+   "name": "reader_mapping_statuses",
+   "description": "Reader-II statuses 容器映射",
+   "value": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "version",
+     "slot",
+     "rootRef",
+     "containerKind",
+     "name",
+     "fields"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "statuses"
+      ]
+     },
+     "rootRef": {
+      "type": "string",
+      "enum": [
+       "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+      ]
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "effect",
+       "duration"
+      ],
+      "properties": {
+       "effect": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "duration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "source": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "construct": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "constants": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path",
+          "value"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          },
+          "value": {
+           "anyOf": [
+            {
+             "type": "string"
+            },
+            {
+             "type": "number"
+            },
+            {
+             "type": "boolean"
+            },
+            {
+             "type": "null"
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "inventory": {
+   "name": "reader_mapping_inventory",
+   "description": "Reader-II inventory 容器映射",
+   "value": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "version",
+     "slot",
+     "rootRef",
+     "containerKind",
+     "name",
+     "fields"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "inventory"
+      ]
+     },
+     "rootRef": {
+      "type": "string",
+      "enum": [
+       "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+      ]
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path",
+         "value"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+       "count": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "quality": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "type": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "tags": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "effect": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "description": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "entryKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "count",
+       "name"
+      ]
+     },
+     "construct": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "constants": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path",
+          "value"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          },
+          "value": {
+           "anyOf": [
+            {
+             "type": "string"
+            },
+            {
+             "type": "number"
+            },
+            {
+             "type": "boolean"
+            },
+            {
+             "type": "null"
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "batch": {
+  "name": "reader_mapping_locked_containers",
+  "description": "Reader-II 已锁定容器批量映射",
+  "value": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "characters",
+    "tasks",
+    "skills",
+    "statuses",
+    "inventory"
+   ],
+   "properties": {
+    "characters": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "version",
+      "slot",
+      "rootRef",
+      "containerKind",
+      "name",
+      "fields"
+     ],
+     "properties": {
+      "version": {
+       "type": "integer",
+       "enum": [
+        1
+       ]
+      },
+      "slot": {
+       "type": "string",
+       "enum": [
+        "characters"
+       ]
+      },
+      "rootRef": {
+       "type": "string",
+       "enum": [
+        "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+       ]
+      },
+      "containerKind": {
+       "type": "string",
+       "enum": [
+        "object",
+        "array"
+       ]
+      },
+      "name": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "from"
+       ],
+       "properties": {
+        "from": {
+         "type": "string",
+         "enum": [
+          "key",
+          "path"
+         ]
+        },
+        "path": {
+         "type": "array",
+         "minItems": 1,
+         "maxItems": 12,
+         "items": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "integer",
+            "minimum": 0
+           }
+          ]
+         }
+        }
+       }
+      },
+      "fields": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "favor"
+       ],
+       "properties": {
+        "favor": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          },
+          "transform": {
+           "type": "object",
+           "additionalProperties": false,
+           "required": [
+            "type"
+           ],
+           "properties": {
+            "type": {
+             "type": "string",
+             "enum": [
+              "identity",
+              "linear",
+              "enum"
+             ]
+            },
+            "scale": {
+             "type": "number"
+            },
+            "offset": {
+             "type": "number"
+            },
+            "values": {
+             "type": "object",
+             "minProperties": 1,
+             "additionalProperties": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+             }
+            }
+           }
+          }
+         }
+        },
+        "present": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "identity": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "tasks": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "version",
+      "slot",
+      "rootRef",
+      "containerKind",
+      "name",
+      "fields"
+     ],
+     "properties": {
+      "version": {
+       "type": "integer",
+       "enum": [
+        1
+       ]
+      },
+      "slot": {
+       "type": "string",
+       "enum": [
+        "tasks"
+       ]
+      },
+      "rootRef": {
+       "type": "string",
+       "enum": [
+        "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+       ]
+      },
+      "containerKind": {
+       "type": "string",
+       "enum": [
+        "object",
+        "array"
+       ]
+      },
+      "name": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "from"
+       ],
+       "properties": {
+        "from": {
+         "type": "string",
+         "enum": [
+          "key",
+          "path"
+         ]
+        },
+        "path": {
+         "type": "array",
+         "minItems": 1,
+         "maxItems": 12,
+         "items": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "integer",
+            "minimum": 0
+           }
+          ]
+         }
+        }
+       }
+      },
+      "fields": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [],
+       "properties": {}
+      }
+     }
+    },
+    "skills": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "version",
+      "slot",
+      "rootRef",
+      "containerKind",
+      "name",
+      "fields"
+     ],
+     "properties": {
+      "version": {
+       "type": "integer",
+       "enum": [
+        1
+       ]
+      },
+      "slot": {
+       "type": "string",
+       "enum": [
+        "skills"
+       ]
+      },
+      "rootRef": {
+       "type": "string",
+       "enum": [
+        "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+       ]
+      },
+      "containerKind": {
+       "type": "string",
+       "enum": [
+        "object",
+        "array"
+       ]
+      },
+      "name": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "from"
+       ],
+       "properties": {
+        "from": {
+         "type": "string",
+         "enum": [
+          "key",
+          "path"
+         ]
+        },
+        "path": {
+         "type": "array",
+         "minItems": 1,
+         "maxItems": 12,
+         "items": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "integer",
+            "minimum": 0
+           }
+          ]
+         }
+        }
+       }
+      },
+      "fields": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [],
+       "properties": {}
+      }
+     }
+    },
+    "statuses": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "version",
+      "slot",
+      "rootRef",
+      "containerKind",
+      "name",
+      "fields"
+     ],
+     "properties": {
+      "version": {
+       "type": "integer",
+       "enum": [
+        1
+       ]
+      },
+      "slot": {
+       "type": "string",
+       "enum": [
+        "statuses"
+       ]
+      },
+      "rootRef": {
+       "type": "string",
+       "enum": [
+        "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+       ]
+      },
+      "containerKind": {
+       "type": "string",
+       "enum": [
+        "object",
+        "array"
+       ]
+      },
+      "name": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "from"
+       ],
+       "properties": {
+        "from": {
+         "type": "string",
+         "enum": [
+          "key",
+          "path"
+         ]
+        },
+        "path": {
+         "type": "array",
+         "minItems": 1,
+         "maxItems": 12,
+         "items": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "integer",
+            "minimum": 0
+           }
+          ]
+         }
+        }
+       }
+      },
+      "fields": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "effect",
+        "duration"
+       ],
+       "properties": {
+        "effect": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "duration": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "source": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      },
+      "construct": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "constants": {
+         "type": "array",
+         "maxItems": 20,
+         "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "path",
+           "value"
+          ],
+          "properties": {
+           "path": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 12,
+            "items": {
+             "anyOf": [
+              {
+               "type": "string",
+               "minLength": 1
+              },
+              {
+               "type": "integer",
+               "minimum": 0
+              }
+             ]
+            }
+           },
+           "value": {
+            "anyOf": [
+             {
+              "type": "string"
+             },
+             {
+              "type": "number"
+             },
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "inventory": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "version",
+      "slot",
+      "rootRef",
+      "containerKind",
+      "name",
+      "fields"
+     ],
+     "properties": {
+      "version": {
+       "type": "integer",
+       "enum": [
+        1
+       ]
+      },
+      "slot": {
+       "type": "string",
+       "enum": [
+        "inventory"
+       ]
+      },
+      "rootRef": {
+       "type": "string",
+       "enum": [
+        "mvu:ref:%5B%22stat_data%22%2C%22%E8%A7%92%E8%89%B2%22%5D"
+       ]
+      },
+      "containerKind": {
+       "type": "string",
+       "enum": [
+        "object",
+        "array"
+       ]
+      },
+      "name": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "from"
+       ],
+       "properties": {
+        "from": {
+         "type": "string",
+         "enum": [
+          "key",
+          "path",
+          "value"
+         ]
+        },
+        "path": {
+         "type": "array",
+         "minItems": 1,
+         "maxItems": 12,
+         "items": {
+          "anyOf": [
+           {
+            "type": "string",
+            "minLength": 1
+           },
+           {
+            "type": "integer",
+            "minimum": 0
+           }
+          ]
+         }
+        }
+       }
+      },
+      "fields": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [],
+       "properties": {
+        "count": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "quality": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "type": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "tags": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "effect": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        },
+        "description": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      },
+      "entryKind": {
+       "type": "string",
+       "enum": [
+        "object",
+        "count",
+        "name"
+       ]
+      },
+      "construct": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "constants": {
+         "type": "array",
+         "maxItems": 20,
+         "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "path",
+           "value"
+          ],
+          "properties": {
+           "path": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 12,
+            "items": {
+             "anyOf": [
+              {
+               "type": "string",
+               "minLength": 1
+              },
+              {
+               "type": "integer",
+               "minimum": 0
+              }
+             ]
+            }
+           },
+           "value": {
+            "anyOf": [
+             {
+              "type": "string"
+             },
+             {
+              "type": "number"
+             },
+             {
+              "type": "boolean"
+             },
+             {
+              "type": "null"
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "mappingsSchema": {
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+   "characters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name",
+     "fields"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "characters"
+      ]
+     },
+     "rootRef": {
+      "type": "string"
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "favor"
+      ],
+      "properties": {
+       "favor": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         },
+         "transform": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "type"
+          ],
+          "properties": {
+           "type": {
+            "type": "string",
+            "enum": [
+             "identity",
+             "linear",
+             "enum"
+            ]
+           },
+           "scale": {
+            "type": "number"
+           },
+           "offset": {
+            "type": "number"
+           },
+           "values": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+             "type": "number",
+             "minimum": 0,
+             "maximum": 100
+            }
+           }
+          }
+         }
+        }
+       },
+       "present": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "identity": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "tasks": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "tasks"
+      ]
+     },
+     "rootRef": {
+      "type": "string"
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {}
+     }
+    }
+   },
+   "skills": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "skills"
+      ]
+     },
+     "rootRef": {
+      "type": "string"
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {}
+     }
+    }
+   },
+   "statuses": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name",
+     "fields"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "statuses"
+      ]
+     },
+     "rootRef": {
+      "type": "string"
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "effect",
+       "duration"
+      ],
+      "properties": {
+       "effect": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "duration": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "source": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "construct": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "constants": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path",
+          "value"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          },
+          "value": {
+           "anyOf": [
+            {
+             "type": "string"
+            },
+            {
+             "type": "number"
+            },
+            {
+             "type": "boolean"
+            },
+            {
+             "type": "null"
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "inventory": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name"
+    ],
+    "properties": {
+     "version": {
+      "type": "integer",
+      "enum": [
+       1
+      ]
+     },
+     "slot": {
+      "type": "string",
+      "enum": [
+       "inventory"
+      ]
+     },
+     "rootRef": {
+      "type": "string"
+     },
+     "containerKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "array"
+      ]
+     },
+     "name": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "from"
+      ],
+      "properties": {
+       "from": {
+        "type": "string",
+        "enum": [
+         "key",
+         "path",
+         "value"
+        ]
+       },
+       "path": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "items": {
+         "anyOf": [
+          {
+           "type": "string",
+           "minLength": 1
+          },
+          {
+           "type": "integer",
+           "minimum": 0
+          }
+         ]
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+       "count": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "quality": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "type": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "tags": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "effect": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       },
+       "description": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "path"
+        ],
+        "properties": {
+         "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1
+            },
+            {
+             "type": "integer",
+             "minimum": 0
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "entryKind": {
+      "type": "string",
+      "enum": [
+       "object",
+       "count",
+       "name"
+      ]
+     },
+     "construct": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "constants": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "path",
+          "value"
+         ],
+         "properties": {
+          "path": {
+           "type": "array",
+           "minItems": 1,
+           "maxItems": 12,
+           "items": {
+            "anyOf": [
+             {
+              "type": "string",
+              "minLength": 1
+             },
+             {
+              "type": "integer",
+              "minimum": 0
+             }
+            ]
+           }
+          },
+          "value": {
+           "anyOf": [
+            {
+             "type": "string"
+            },
+            {
+             "type": "number"
+            },
+            {
+             "type": "boolean"
+            },
+            {
+             "type": "null"
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

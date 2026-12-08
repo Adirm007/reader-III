@@ -1,0 +1,91 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-pictags",
+  "title": "探针·配图",
+  "version": "1",
+  "scope": "card",
+  "models": {
+    "main": {
+      "follow": "agent"
+    }
+  },
+  "markers": [
+    {
+      "id": "pic",
+      "pattern": "<pic>[\\s\\S]*?</pic>",
+      "fingerprint": "ignore",
+      "prompt": "strip"
+    }
+  ],
+  "hooks": [
+    {
+      "id": "tag",
+      "on": "after_reply",
+      "mode": "background",
+      "steps": [
+        {
+          "id": "looks",
+          "type": "read",
+          "path": "${storage.card}/looks.json",
+          "optional": true
+        },
+        {
+          "id": "floor",
+          "type": "collect",
+          "select": "trigger"
+        },
+        {
+          "id": "ask",
+          "type": "llm",
+          "model": "main",
+          "system": [
+            "@knowledge:probe-pic-guide",
+            "测试·配图·系统"
+          ],
+          "user": [
+            {
+              "label": "测试·形象库",
+              "text": "${steps.looks.text}"
+            },
+            {
+              "label": "测试·正文",
+              "text": "${steps.floor.text}"
+            }
+          ],
+          "output": {
+            "format": "json",
+            "schema": {
+              "type": "object",
+              "required": [
+                "tags",
+                "looks"
+              ],
+              "properties": {
+                "tags": {
+                  "type": "string"
+                },
+                "looks": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "put",
+          "type": "patch_message",
+          "op": "upsert_block",
+          "marker": "pic",
+          "text": "<pic>${steps.ask.tags}</pic>"
+        },
+        {
+          "id": "keep",
+          "type": "write",
+          "path": "${storage.card}/looks.json",
+          "mode": "json_merge",
+          "value": "${steps.ask.looks}"
+        }
+      ]
+    }
+  ]
+}

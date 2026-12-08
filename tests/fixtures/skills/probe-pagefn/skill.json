@@ -1,0 +1,36 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-pagefn",
+  "title": "探针·页面",
+  "version": "1",
+  "permissions": [
+    {
+      "effect": "danger",
+      "scope": "tavern",
+      "tool": "run_js"
+    }
+  ],
+  "actions": [
+    {
+      "id": "draw",
+      "label": "出图",
+      "steps": [
+        {
+          "id": "call",
+          "type": "script",
+          "target": "page",
+          "code": "return await window.probeDraw(input.prompt);",
+          "input": {
+            "prompt": "${input.prompt}"
+          }
+        },
+        {
+          "id": "save",
+          "type": "write",
+          "path": "${storage.chat}/image.txt",
+          "text": "${steps.call}"
+        }
+      ]
+    }
+  ]
+}

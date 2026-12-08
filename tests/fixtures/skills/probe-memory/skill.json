@@ -1,0 +1,115 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-memory",
+  "title": "探针·记忆",
+  "version": "1",
+  "scope": "chat",
+  "anchors": "drop",
+  "models": {
+    "main": {
+      "follow": "agent"
+    }
+  },
+  "settings": [
+    {
+      "key": "keep",
+      "type": "number",
+      "label": "保留",
+      "default": 2,
+      "min": 0,
+      "max": 50
+    }
+  ],
+  "slots": [
+    {
+      "key": "recall",
+      "label": "前情",
+      "position": 4,
+      "depth": 1,
+      "order": 120
+    }
+  ],
+  "hooks": [
+    {
+      "id": "digest",
+      "on": "after_reply",
+      "mode": "background",
+      "per": "message",
+      "steps": [
+        {
+          "id": "pick",
+          "type": "collect",
+          "select": "unprocessed",
+          "skipLast": "${settings.keep}"
+        },
+        {
+          "id": "sum",
+          "type": "llm",
+          "when": "len(steps.pick.floors) > 0",
+          "model": "main",
+          "system": [
+            "测试·记忆·总结"
+          ],
+          "user": [
+            "${steps.pick.text}"
+          ],
+          "output": "text"
+        },
+        {
+          "id": "save",
+          "type": "write",
+          "when": "len(steps.pick.floors) > 0",
+          "path": "${storage.chat}/memory.jsonl",
+          "mode": "segment",
+          "sources": "${steps.pick.floors}",
+          "text": "${steps.sum}"
+        },
+        {
+          "id": "done",
+          "type": "mark",
+          "when": "len(steps.pick.floors) > 0",
+          "sources": "${steps.pick.floors}"
+        }
+      ]
+    },
+    {
+      "id": "recall",
+      "on": "before_generation",
+      "mode": "blocking",
+      "cache": "inputs",
+      "steps": [
+        {
+          "id": "mem",
+          "type": "read",
+          "path": "${storage.chat}/memory.jsonl",
+          "optional": true
+        },
+        {
+          "id": "ask",
+          "type": "llm",
+          "model": "main",
+          "system": [
+            "测试·记忆·回忆"
+          ],
+          "user": [
+            {
+              "label": "测试·记忆",
+              "text": "${steps.mem.text}"
+            },
+            {
+              "label": "测试·输入",
+              "text": "${trigger.userInput}"
+            }
+          ],
+          "output": "text"
+        },
+        {
+          "id": "put",
+          "type": "inject",
+          "slot": "recall",
+          "text": "${steps.ask}"
+        }
+      ]
+    }
+  ]
+}

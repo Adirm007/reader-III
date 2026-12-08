@@ -1,0 +1,62 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-compress",
+  "title": "探针·压缩",
+  "version": "1",
+  "settings": [
+    {
+      "key": "keep",
+      "type": "number",
+      "label": "保留",
+      "default": 2,
+      "min": 1,
+      "max": 100
+    }
+  ],
+  "hooks": [
+    {
+      "id": "fold",
+      "on": "before_prompt",
+      "mode": "blocking",
+      "when": "prompt.length > settings.keep",
+      "steps": [
+        {
+          "id": "sum",
+          "type": "read",
+          "path": "${storage.chat}/summary.md",
+          "optional": true
+        },
+        {
+          "id": "hide",
+          "type": "rewrite_prompt",
+          "op": "hide",
+          "from": 0,
+          "to": "${prompt.length - settings.keep - 1}"
+        },
+        {
+          "id": "put",
+          "type": "rewrite_prompt",
+          "when": "len(steps.sum.text) > 0",
+          "op": "insert",
+          "at": 0,
+          "role": "system",
+          "text": "${steps.sum.text}"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "note",
+      "label": "写摘要",
+      "steps": [
+        {
+          "id": "w",
+          "type": "write",
+          "path": "${storage.chat}/summary.md",
+          "text": "${input.text}"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-combo-b",
+  "title": "探针·乙",
+  "version": "1",
+  "exports": [
+    {
+      "id": "shape",
+      "steps": [
+        {
+          "id": "out",
+          "type": "set",
+          "path": "vars.text",
+          "value": "测试·乙:${upper(input.word)}"
+        }
+      ]
+    }
+  ]
+}

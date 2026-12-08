@@ -1,0 +1,49 @@
+{
+  "schema": "reader-ii-skill/1",
+  "name": "probe-dice",
+  "title": "探针·掷骰",
+  "version": "1",
+  "slots": [
+    {
+      "key": "dice",
+      "label": "判定",
+      "position": 4,
+      "depth": 0,
+      "order": 110
+    }
+  ],
+  "hooks": [
+    {
+      "id": "roll",
+      "on": "before_generation",
+      "mode": "blocking",
+      "steps": [
+        {
+          "id": "calc",
+          "type": "script",
+          "file": "scripts/roll.js",
+          "input": {
+            "text": "${trigger.userInput}"
+          }
+        },
+        {
+          "id": "put",
+          "type": "inject",
+          "slot": "dice",
+          "text": "测试·点数 ${steps.calc.roll}"
+        },
+        {
+          "id": "gate",
+          "type": "branch",
+          "if": "steps.calc.stop",
+          "then": [
+            {
+              "id": "halt",
+              "type": "stop_generation"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
