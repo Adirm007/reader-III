@@ -403,7 +403,7 @@
         asking += on ? 1 : -1;
         task.job.update({ actions: (task.baseActions || []).concat(asking > 0 ? [{ id: 'approve', label: '批准', run: function () { deps.open(name); } }] : []) });
       }
-      Object.assign(ops, { journalRun: journal, log: log, job: task.job,
+      Object.assign(ops, { journalRun: journal, log: log, job: task.job, onUsage: opts.onUsage,
         release: function () { task.reason = task.spec.onTimeout || 'release'; task.controller.abort(); task.interrupt(); },
         onRequestController: function (ctl) { task.requestController = ctl; },
         onStream: function (part) {
@@ -414,7 +414,7 @@
           return confirm(d, name, signal).finally(function () { approvalEntry(false); });
         },
         stopGeneration: function () { if (!dry) abortGeneration(detail); },
-        call: function (other, id, input) { ops.check(); return run(other, id, input, { stack: opts.stack, detail: detail, dryRun: dry, parentSignal: signal }); },
+        call: function (other, id, input, preview) { ops.check(); return run(other, id, input, { stack: opts.stack, detail: detail, dryRun: dry || !!preview, parentSignal: signal, onUsage: ops.onUsage }); },
         emit: function (event, data) { if (!dry) broadcast(name, task.spec.id, event, data); } });
       var cancelParent = function () { task.controller.abort(); task.interrupt(); };
       if (opts.parentSignal) { if (opts.parentSignal.aborted) cancelParent(); else opts.parentSignal.addEventListener('abort', cancelParent, { once: true }); }
@@ -671,7 +671,7 @@
       return packages.tree(paths(name, owner()).chat, name);
     }
     /* 夜梦助手（或别的工具调用）写了 ws:/skills/<名>/ 下的文件：立刻重载那个包，把校验结果作为数据交回工具结果。 */
-    async function report(list) {
+    async function report(list, options) {
       var names = Array.from(new Set((list || []).map(function (path) {
         var m = /^ws:\/skills\/([a-z0-9][a-z0-9-]{1,47})(?:\/|$)/.exec(String(path || '').split('#')[0]);
         return m && m[1];
@@ -681,7 +681,8 @@
         var item = await packages.reload(name);
         if (item) rows.push({ skill: name, ok: !item.error, errors: item.errors || [] });
       }
-      return rows.length ? modules.promptText('prompt.skill.report') + '\n' + JSON.stringify(rows) : '';
+      var text = rows.length ? modules.promptText('prompt.skill.report') + '\n' + JSON.stringify(rows) : '';
+      return options && options.structured ? { text: text, rows: rows } : text;
     }
     /* 声明的权限逐条按现有规则判一遍（不加限制，只报告「现在会放行 / 会问 / 会拒」）。 */
     function preflight(name) {

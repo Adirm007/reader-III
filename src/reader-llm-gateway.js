@@ -677,11 +677,18 @@
       return modules.llmStream.createCollector({ onProgress: typeof request.onStream === 'function' ? request.onStream : null });
     }
 
+    function reportUsage(request, result) {
+      if (typeof request.onUsage !== 'function') return;
+      try { request.onUsage(result && (result.usage || result.usageMetadata) || null); }
+      catch (_) { /* 用量显示不参与重试决策 */ }
+    }
+
     /*
      * 多轮消息生成。request:
      *   messages [{role, content}]  route  maxTokens  temperature  timeoutMs  retries  signal  jsonSchema
      *   stream      true：能流式的通道（酒馆后端、直连）边收边读，timeoutMs 改为空闲超时；别的通道照旧整份返回
      *   onStream    流式进度回调（节流过的）：{ phase, textChars, reasoningChars, toolName, toolChars, … }
+     *   onUsage     每次收到响应回调用量原文；上游未提供时传 null
      *   allowEmpty  空回复不算失败（总导演的草稿工作台已经写好时，最后一句确认可以是空的）
      * 返回文本；空回复与瞬时错误按 retries 重试。流式已经吐出实质正文后断开的，不从头重试，错误上带着 partialText。
      */
@@ -756,6 +763,7 @@
             }
             return generateRaw(config);
           }, generationId, timeoutMs, request.signal, collector ? { collector: collector } : null);
+          reportUsage(request, result);
           if (isolatedRoute(request) || rich) {
             if (request.checkProviderStop && result && typeof result === 'object') {
               var firstChoice = result.choices && result.choices[0], providerMessage = firstChoice && firstChoice.message;
@@ -1671,6 +1679,7 @@
             if (support.via === 'direct') return directRequest(api, messages, live);
             return mainRequest(messages, live);
           }, '', timeoutMs, request.signal, collector ? { collector: collector } : null);
+          reportUsage(request, data);
           if (request.checkProviderStop && data && typeof data === 'object') {
             var firstChoice = data.choices && data.choices[0], providerMessage = firstChoice && firstChoice.message;
             var reason = data.promptFeedback && data.promptFeedback.blockReason || data.stop_reason ||

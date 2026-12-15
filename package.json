@@ -1,6 +1,6 @@
 {
   "name": "reader-iii",
-  "version": "1.0.0-alpha.1",
+  "version": "1.0.0-alpha.2",
   "private": true,
   "description": "Reader-III · 夜梦：酒馆扩展（仓库根，主包在 dist/）+ 可选的后端伴侣（companion/）。这个文件只是让整个仓库克隆进酒馆的 plugins/ 时，酒馆能找到后端伴侣的入口。",
   "main": "companion/index.mjs",

@@ -79,6 +79,7 @@
       var state = {seen:Object.create(null), opts:{confirm:ops.confirm}, skill:owner, raw:raw, emit:function(){},
         run:access.scope === 'workspace' ? null : ops.journalRun, chatKey:kit.chatKey(), check:function(){check(ops);}, ownWrite:ops.ownWrite, preview:preview,
         toolCtx:{signal:ops.signal,run:access.scope === 'workspace' ? null : ops.journalRun,resultCap:agent.getSettings().resultCap,userText:'',
+          callSkill:ops.call,onUsage:ops.onUsage,
           canReadRule:function(book,entry){var p='wb:/'+modules.vfsEnc(book)+(entry===undefined?'':'/'+modules.vfsEnc(entry));return agent.permissions.evaluate({effect:'read',scope:'card',tool:'read',path:p,skill:owner}).decision==='allow';}}};
       if (access.effect !== 'read') log(ops,{type:'write',tool:def.name,path:access.path,preview:!!preview});
       var res=await executor.execute(def,args,def.name,state);
@@ -102,6 +103,7 @@
     async function tool(name,args,ctx,ops) {
       var def=registry.find(name); if (!def) throw new Error('未知工具 '+name);
       var coerced=modules.agentProtocol.coerce(def,args || {}); if(coerced.error) throw new Error(coerced.error);
+      if(name==='skill_run' && ops.dryRun) coerced.args.dryRun=true;
       // 工具自己声明的 effect / scope / confirmEach 原样交给执行器，与夜梦助手调用同一个工具时的判定一致。
       return execute(def,coerced.args,ctx,ops,false);
     }
@@ -184,7 +186,7 @@
         });
         var answer=await (ops.ownRequest || function(fn){return fn();})(function(){return modules.runSkillAgent({llm:llm,kind:kind,messages:messages,tools:defs,maxRounds:s.maxRounds,maxTokens:max,
           timeoutMs:s.timeoutMs,contextWindow:windowSize,protocol:s.protocol,signal:ops.signal,workspace:s.workspace || [],checkpoint:ops.savedCheckpoint,
-          inbox:ops.inbox,onCheckpoint:ops.checkpoint,onRequestController:ops.onRequestController,guard:function(){check(ops);},onStream:ops.onStream,stream:s.stream,
+          inbox:ops.inbox,onCheckpoint:ops.checkpoint,onRequestController:ops.onRequestController,guard:function(){check(ops);},onStream:ops.onStream,onUsage:ops.onUsage,stream:s.stream,
           parseDelivery:function(raw){return parseOutput(raw,out);},onRequest:request,onReply:response,
           note:function(key,data){return modules.promptText('prompt.agent.'+key,{data:JSON.stringify(data || {})},name);}});});
         if(ops.clearCheckpoint)await ops.clearCheckpoint();
@@ -193,7 +195,7 @@
       for(var i=0;i<=(s.retries===undefined?1:s.retries);i++) {
         check(ops);request(messages);
         var raw=str(await (ops.ownRequest || function(fn){return fn();})(function(){return llm.chatTask({kind:kind,messages:messages,maxTokens:max,timeoutMs:s.timeoutMs,retries:0,cacheMs:s.cacheMs || 0,signal:ops.signal,
-          stream:s.stream,onStream:ops.onStream,generationId:'reader-skill-'+(ops.runId || ctx.skill.name)});}));
+          stream:s.stream,onStream:ops.onStream,onUsage:ops.onUsage,generationId:'reader-skill-'+(ops.runId || ctx.skill.name)});}));
         check(ops);response(raw);
         try{return parseOutput(raw,out);}catch(e){if(i>=(s.retries===undefined?1:s.retries))throw e;
           messages=messages.concat([{role:'assistant',content:raw},{role:'user',content:modules.promptText('prompt.retry.format',{error:e.message},name)+'\n'+e.message}]);}

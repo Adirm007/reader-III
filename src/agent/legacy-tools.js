@@ -130,7 +130,7 @@
       summary: '整理已经完成且尚未归档的用户与助手聊天，从中提取值得记住的内容。',
       params: [],
       run: async function (args, ctx) {
-        var report = await memory.consolidate({ signal: ctx && ctx.signal });
+        var report = await memory.consolidate({ signal: ctx && ctx.signal, onUsage: ctx && ctx.onUsage });
         return { ok: report.ok, added: report.added, updated: report.updated, skipped: report.skipped, errors: report.errors, note: report.note || report.error || '' };
       }
     });

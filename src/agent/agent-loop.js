@@ -525,7 +525,7 @@
     async function askOnce(reqMessages, maxTokens, reqSignal) {
       var common = {
         kind: o.kind, maxTokens: maxTokens, timeoutMs: o.timeoutMs, signal: reqSignal, retries: o.retries, cacheMs: o.cacheMs,
-        generationId: o.generationId,
+        generationId: o.generationId, onUsage: o.onUsage,
         stream: o.stream !== false, onStream: streamWatcher(), allowEmpty: hasOutline()
       };
       try {
@@ -785,7 +785,7 @@
                 kind: o.kind,
                 messages: plainMessages(messages).concat([{ role: 'user', content: notes.finale(forced, ws()) }]),
                 maxTokens: fitted.maxTokens, timeoutMs: o.timeoutMs, signal: fallbackReq.signal, retries: 0, cacheMs: o.cacheMs,
-                generationId: o.generationId, stream: o.stream !== false, onStream: streamWatcher(), allowEmpty: hasOutline()
+                generationId: o.generationId, onUsage: o.onUsage, stream: o.stream !== false, onStream: streamWatcher(), allowEmpty: hasOutline()
               }));
             } catch (fbErr) {
               fallbackReq.cleanup();
@@ -1010,7 +1010,7 @@
     var retryMark = str(modules.SKILL_COPY && modules.SKILL_COPY['prompt.agent.retry'] && modules.SKILL_COPY['prompt.agent.retry'].text).split('$' + '{')[0].trim();
     function abortError() { return Object.assign(new Error('已停止'), { name: 'AbortError' }); }
     var out = await runAgentLoop({
-      llm: model, kind: kind, generationId: o.generationId, timeoutMs: o.timeoutMs, retries: 0, cacheMs: o.cacheMs, stream: o.stream,
+      llm: model, kind: kind, generationId: o.generationId, timeoutMs: o.timeoutMs, retries: 0, cacheMs: o.cacheMs, stream: o.stream, onUsage: o.onUsage,
       maxTokens: Math.min(o.maxTokens || 2048, Math.max(1, windowSize - 1)), modelWindow: windowSize, resultCap: Math.max(1, o.resultCap || 9000), parallel: 4,
       cfg: { maxSteps: maxRounds, toolProtocol: want }, proto: { mode: mode, via: '', key: key, reason: '', fallback: fallback },
       rememberTextOnly: function (k) { textOnly.set(k, true); },

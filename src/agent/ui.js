@@ -61,7 +61,7 @@
     var running = false;
     var runningChat = null;
     var pendingUserNode = null;
-    var pendingInput = '', contextUsage = null, loadingThreads = false;
+    var pendingInput = '', contextUsage = null, reportedUsage = null, loadingThreads = false;
     var threadRefresh = 0;
     var threads = agent.threads;
     var pendingConfirms = [];
@@ -122,7 +122,7 @@
 
     /* 运行中途的一行提示：protocol（原生调用走不通，改走文本协议）、nudge（她只说不做，已提醒一次）。 */
     function notice(kind, text) {
-      clearIndicator();
+      if (kind !== 'shortcut') clearIndicator();
       var node = append(icon('info') + '<span>' + esc(text) + '</span>', 'ra-notice');
       if (node) node.setAttribute('data-notice', kind);
     }
@@ -228,6 +228,12 @@
       if (!log) return;
       log.innerHTML = '';
       var turns = agent.getHistory();
+      if (!running) {
+        var latest = turns[turns.length - 1];
+        contextUsage = null;
+        reportedUsage = latest && latest.role === 'assistant' && latest.usage || null;
+        refreshFoot();
+      }
       var checkpoint = threads.checkpoint();
       if (checkpoint) {
         var handoff = checkpoint.task ? '<p class="ra-note">任务：' + esc(checkpoint.task) + '</p>' : '';
@@ -277,7 +283,7 @@
         if (reload) await threads.refresh();
         else await threads.ready();
         if (threadRefresh !== seq || !overlay) return;
-        contextUsage = null;
+        contextUsage = null; reportedUsage = null;
         if (!running) renderHistory();
       } catch (error) { notice('thread', message(error)); }
       finally {
@@ -352,6 +358,34 @@
 
     function stepHtml(label, detail) {
       return '<details><summary><span class="st">' + icon('spin') + '</span><span>' + esc(label) + '</span></summary><pre>' + esc(detail) + '</pre></details>';
+    }
+
+    /* 步骤编号从每次请求的 0-0 重新开始。只更新这次仍在执行的步骤。 */
+    var pendingSteps = new Map();
+    function stepLabel(event) {
+      if (event.description && event.description !== event.name) return event.description;
+      var verb = { read: '读取', ls: '查看目录', grep: '查找', skill: '查阅', skill_status: '查看状态', skill_run: '运行动作', todo: '更新计划' }[event.name];
+      return verb ? (verb + ' ' + (event.args.path || event.args.name || '')).trim() : event.name;
+    }
+
+    /* 只收起连续成功的步骤。保留错误、确认卡和用户已经展开的详情。 */
+    function foldSteps() {
+      if (!pendingUserNode || !pendingUserNode.isConnected) return;
+      var current = pendingUserNode.nextElementSibling;
+      function foldable(node) {
+        return node && node.matches('.ra-step[data-state="ok"]') && !node.querySelector('[open]') && !node.contains(doc.activeElement);
+      }
+      while (current) {
+        if (!foldable(current)) { current = current.nextElementSibling; continue; }
+        var first = current, count = 0;
+        do { count++; current = current.nextElementSibling; } while (foldable(current));
+        if (count < 2) continue;
+        var trace = doc.createElement('details');
+        trace.className = 'ra-trace';
+        trace.innerHTML = '<summary>' + icon('check') + '已完成 ' + count + ' 个步骤' + icon('chevron') + '</summary>';
+        first.before(trace);
+        while (trace.nextElementSibling !== current) trace.appendChild(trace.nextElementSibling);
+      }
     }
 
     function reviewPermission(request) {
@@ -436,6 +470,8 @@
 
     function onAgentEvent(event) {
       if (!overlay || (running && runningChat !== kit.chatKey())) return;
+      if (event.type === 'start') { contextUsage = null; reportedUsage = null; pendingSteps.clear(); }
+      if (event.type === 'usage') { reportedUsage = event.usage; refreshFoot(); return; }
       if (event.type === 'context') { contextUsage = event; refreshFoot(); return; }
       if (event.type === 'summarizing') { showIndicator(event.strategy === 'handoff' ? '正在整理交接摘要' : '正在压缩上下文'); return; }
       if (event.type === 'retry') {
@@ -453,36 +489,46 @@
       if (event.type === 'thinking') { showIndicator(event.step ? '继续思考 · 已用 ' + event.step + '/' + event.limit + ' 轮' : '思考中'); return; }
       if (event.type === 'thought') { clearIndicator(); append(esc(event.text), 'ra-thought'); return; }
       if (event.type === 'protocol') {
-        notice('protocol', '原生函数调用这条路没走通' + (event.reason ? '（' + event.reason + '）' : '') + '，已改用文本协议接着做。');
+        clearIndicator();
+        append('<details><summary>' + icon('info') + '已自动切换到文本协议' + icon('chevron') + '</summary><div>'
+          + esc(event.reason || '当前连接适合通过文本调用工具。') + '</div></details>', 'ra-switch-note');
         refreshFoot();
         return;
       }
       if (event.type === 'nudge') {
         notice('nudge', event.reason === 'capabilities' ? '已提醒助手核对本次可用的工具。'
+          : event.reason === 'delivery' ? '正在核对执行结果。'
           : event.reason === 'plan' ? '计划里还有待办，已提醒助手继续。' : '她只是应了一声、还没动手，已经提醒她一次。');
         return;
       }
       if (event.type === 'tool_start') {
         clearIndicator();
-        var node = append(stepHtml(event.description && event.description !== event.name ? event.description : event.name, event.name + ' ' + JSON.stringify(event.args)), 'ra-step');
-        if (node) { node.setAttribute('data-step', event.id); node.setAttribute('data-state', 'run'); }
+        var node = append(stepHtml(stepLabel(event), event.name + ' ' + JSON.stringify(event.args)), 'ra-step');
+        if (node) {
+          pendingSteps.set(event.id, node);
+          node.setAttribute('data-step', event.id);
+          node.setAttribute('data-state', 'run');
+        }
         return;
       }
       if (event.type === 'tool_end') {
-        var step = overlay.querySelector('.ra-step[data-step="' + event.id + '"]');
+        var step = pendingSteps.get(event.id);
+        pendingSteps.delete(event.id);
         if (!step) {
           step = append(stepHtml(event.name, ''), 'ra-step');
           if (!step) return;
         }
-        step.setAttribute('data-state', event.ok ? 'ok' : 'bad');
+        step.setAttribute('data-state', event.partial ? 'partial' : event.ok ? 'ok' : 'bad');
         var mark = step.querySelector('.st');
-        if (mark) mark.innerHTML = icon(event.ok ? 'check' : event.denied ? 'ban' : 'cross');
+        if (mark) mark.innerHTML = icon(event.partial ? 'info' : event.ok ? 'check' : event.denied ? 'ban' : 'cross');
+        if (event.partial) step.querySelector('summary>span:last-child').textContent += '（结果不完整）';
         var pre = step.querySelector('pre');
         if (pre) pre.textContent = (pre.textContent ? pre.textContent + '\n' : '') + '→ ' + (event.summary || '');
         return;
       }
       if (event.type === 'final') {
         clearIndicator();
+        foldSteps();
         /* 被停止或出错的一轮：「已停止」「没能完成」已作为提示显示过；这里只把用户那条接上存档（之后可编辑）。带附件的照常显示。 */
         if (event.interrupted && !(event.images && event.images.length) && !(event.videos && event.videos.length)) {
           if (event.turns) showTurn(pendingUserNode, event.turns[0]);
@@ -526,6 +572,12 @@
         append(esc('出错：' + message(error)), 'ra-thought');
       } finally {
         clearIndicator();
+        pendingSteps.forEach(function (step) {
+          step.setAttribute('data-state', 'bad');
+          step.querySelector('.st').innerHTML = icon('ban');
+          step.querySelector('pre').textContent += '\n→ 任务中断，未收到执行结果。';
+        });
+        pendingSteps.clear();
         setRunning(false);
         if (runningChat !== kit.chatKey()) renderHistory();
         runningChat = null;
@@ -562,6 +614,15 @@
       if (contextUsage) {
         node.innerHTML += tag('上下文约 ' + Number(contextUsage.used).toLocaleString() + ' / ' + Number(contextUsage.contextWindow).toLocaleString() + ' tokens'
           + (contextUsage.compactAt > 0 ? ' · ' + Number(contextUsage.compactAt).toLocaleString() + ' 起' + (agent.getSettings().contextStrategy === 'handoff' ? '交接' : '压缩') : ''));
+      }
+      if (reportedUsage && reportedUsage.reported) {
+        var u = reportedUsage;
+        node.innerHTML += tag((contextUsage ? '本轮' : '上轮') + '已报 ' + u.reported + '/' + u.responses + ' 次 · 输入 ' + u.input.toLocaleString()
+          + (u.cacheRead ? '（缓存命中 ' + u.cacheRead.toLocaleString() + '）' : '') + ' · 输出 ' + u.output.toLocaleString());
+      } else {
+        var estimates = contextUsage || reportedUsage;
+        if (estimates && estimates.mainRequests > 1) node.innerHTML += tag((contextUsage ? '' : '上轮') + '主请求 ' + estimates.mainRequests
+          + ' 次 · 累计输入约 ' + estimates.estimatedMainInput.toLocaleString() + ' tokens');
       }
       var status = toolStatus();
       var mode = TOOL_MODE[status.mode] ? status.mode : 'none';
@@ -1374,9 +1435,68 @@
       }
     }
 
+    /* 只更新定制区域，保留正在进行的请求、对话滚动位置、输入草稿与设置编辑。 */
+    var shortcuts = [], customMark = '';
+    function applyCustomization() {
+      if (!overlay || !deps.customization) return;
+      var conf = deps.customization.config(), layout = conf.layout, mark = JSON.stringify(conf);
+      if (customMark === mark) return;
+      var bar = $('.ra-quick'), input = $('#ra-text');
+      $('.ra-name b').textContent = layout.title;
+      input.placeholder = layout.placeholder || (touchInput() ? '想问什么、想让我做什么，直接说。' : '想问什么、想让我做什么，直接说。Enter 发送，Shift+Enter 换行');
+      shortcuts = layout.shortcuts;
+      bar.textContent = '';
+      shortcuts.forEach(function (row, index) {
+        var button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'ra-chip';
+        button.textContent = row.label;
+        button.setAttribute('data-quick', row.prompt || '');
+        button.setAttribute('data-shortcut', String(index));
+        button.disabled = running || agent.isBusy() || loadingThreads || !threads.canRun();
+        bar.appendChild(button);
+      });
+      bar.hidden = !shortcuts.length;
+      $('#ra-custom-style').textContent = conf.css.trim() ? '#' + OVERLAY_ID + '{\n' + conf.css + '\n}' : '';
+      customMark = mark;
+    }
+
+    async function runShortcut(button) {
+      var row = shortcuts[Number(button.getAttribute('data-shortcut'))];
+      if (!row || button.disabled || running || agent.isBusy()) return;
+      if (row.prompt) return send(row.prompt);
+      if (row.tab) return showTab(row.tab);
+      if (row.draft) {
+        var input = $('#ra-text');
+        input.value += (input.value ? '\n' : '') + row.draft;
+        fitInput(); input.focus(); return;
+      }
+      var chat = kit.chatKey(), thread = threads.currentId();
+      button.disabled = true;
+      try {
+        var result = await deps.skills.run(row.skill, row.action, row.input);
+        if (result && result.ok === false) throw new Error(result.error || result.reason || '动作未完成');
+        if (chat === kit.chatKey() && thread === threads.currentId()) notice('shortcut', row.label + ' · 完成');
+      } catch (error) {
+        if (chat === kit.chatKey() && thread === threads.currentId()) notice('shortcut', row.label + ' · ' + message(error));
+      } finally { if (overlay) threadControls(); }
+    }
+
+    function inspect() {
+      if (!overlay || !overlay.open) return { open: false };
+      function box(node) {
+        var style = host.getComputedStyle(node), rect = node.getBoundingClientRect();
+        return { width: Math.round(rect.width), height: Math.round(rect.height), fontSize: style.fontSize, color: style.color, background: style.backgroundColor };
+      }
+      var sheet = $('#ra-custom-style').sheet, rootRule = sheet && sheet.cssRules[0];
+      return { open: true, tab: tab === 'director' ? 'skills' : tab, theme: overlay.getAttribute('data-theme'), title: $('.ra-name b').textContent,
+        placeholder: $('#ra-text').placeholder, shortcuts: Array.from(overlay.querySelectorAll('[data-quick]'), function (button) { return button.textContent; }),
+        shell: box($('.ra-shell')), input: box($('#ra-text')), message: $('.ra-msg') ? box($('.ra-msg')) : null,
+        customStyle: !!(rootRule && (rootRule.style && rootRule.style.length || rootRule.cssRules && rootRule.cssRules.length)) };
+    }
+
     function build() {
       if (theme) theme.ensure(doc);
-      var touch = touchInput();
       overlay = doc.createElement('dialog');
       overlay.id = OVERLAY_ID;
       overlay.setAttribute('aria-label', '夜梦助手');
@@ -1387,9 +1507,10 @@
         + '<section class="ra-pane" data-pane="chat"><div class="ra-threads"><label for="ra-thread-select">对话</label><select id="ra-thread-select" aria-label="按所属卡切换对话"></select>'
         + '<button type="button" class="ra-btn is-small" data-act="thread-new">新建</button><button type="button" class="ra-btn is-small" data-act="thread-delete">删除</button></div>'
         + '<p id="ra-thread-status" role="status" hidden></p><div class="ra-log" id="ra-log" aria-live="polite"></div>'
-        + '<div class="ra-quick"><button type="button" class="ra-chip" data-quick="看看页面最近有没有报错，帮我找出原因。">查报错</button><button type="button" class="ra-chip" data-quick="读一下当前角色卡和它绑定的世界书，概括设定，再指出可以改进的地方。">看看这张卡</button><button type="button" class="ra-chip" data-quick="把我们最近的助手对话整理成记忆，告诉我记下了什么。">整理记忆</button><button type="button" class="ra-chip" data-quick="你还记得我们聊过哪些事？">你还记得什么</button></div>'
-        + '<div class="ra-input"><textarea id="ra-text" rows="1" aria-label="对夜梦说的话" placeholder="' + (touch ? '想问什么、想让我做什么，直接说。' : '想问什么、想让我做什么，直接说。Enter 发送，Shift+Enter 换行') + '"></textarea><button type="button" class="ra-btn is-main" id="ra-send">发送</button></div>'
-        + '<div class="ra-foot"><div class="ra-tags"><span id="ra-foot-text"></span><button type="button" class="ra-tag" id="ra-tool-mode" data-act="goto-tools" data-mode="none">工具：不可用</button></div>'
+        + '<div class="ra-quick"></div>'
+        + '<div class="ra-input"><textarea id="ra-text" rows="1" aria-label="对夜梦说的话"></textarea><button type="button" class="ra-btn is-main" id="ra-send">发送</button></div>'
+        + '<div class="ra-foot"><div class="ra-tags"><button type="button" id="ra-foot-toggle" class="ra-tag" data-act="usage" aria-controls="ra-foot-text" aria-expanded="false">用量' + icon('chevron') + '</button>'
+        + '<span id="ra-foot-text"></span><button type="button" class="ra-tag" id="ra-tool-mode" data-act="goto-tools" data-mode="none">工具：不可用</button></div>'
         + '<button type="button" class="ra-btn is-small is-ghost" data-act="clear">清空对话</button></div></section>'
         + '<section class="ra-pane" data-pane="director">' + (skillsUi ? '<div class="ra-threads"><label for="rk-skill-select">Skill</label><select id="rk-skill-select" data-k="selected"></select><button type="button" class="ra-btn is-small" data-act="skill-new">新建</button></div>' : '') + '<div id="rk-director" class="ra-scroll"></div><div id="rk-detail" class="ra-scroll" hidden></div><div class="rd-bar" hidden><span class="ra-status" data-ra-status="director" role="status"></span></div><div class="rd-bar" hidden><span id="rk-note" class="ra-status" role="status"></span></div></section>'
         + '<section class="ra-pane" data-pane="memory"><div class="ra-scroll"></div></section>'
@@ -1402,7 +1523,7 @@
         var tabButton = event.target.closest('.ra-tab');
         if (tabButton) { showTab(tabButton.getAttribute('data-tab')); return; }
         var quick = event.target.closest('[data-quick]');
-        if (quick && !running) { send(quick.getAttribute('data-quick')); return; }
+        if (quick) { runShortcut(quick); return; }
         if (event.target.closest('#ra-send')) { send(); return; }
         var actor = event.target.closest('[data-act]');
         if (!actor) return;
@@ -1427,6 +1548,7 @@
           if (jumpTab === 'settings' && jumpSection) gotoSection(jumpSection, false);
         }
         else if (action === 'goto-tools') { showTab('settings'); gotoSection('ra-tools-card', false); }
+        else if (action === 'usage') actor.setAttribute('aria-expanded', actor.getAttribute('aria-expanded') === 'true' ? 'false' : 'true');
         else if (action === 'save-settings') saveSettingsFromForm();
         else if (action.indexOf('skill-') === 0 && skillsUi) skillsUi.action(action, actor);
         else if (action.indexOf('dir-') === 0) { if (directorUi) directorUi.action(action, actor); }
@@ -1497,6 +1619,12 @@
       if (scroller) scroller.addEventListener('scroll', function () { spy(false); }, { passive: true });
       var gScroller = guideScroll();
       if (gScroller) gScroller.addEventListener('scroll', function () { spyGuide(false); }, { passive: true });
+      if (deps.customization) {
+        var style = doc.createElement('style');
+        style.id = 'ra-custom-style';
+        overlay.appendChild(style);
+      }
+      customMark = '';
       doc.body.appendChild(overlay);
     }
 
@@ -1507,6 +1635,7 @@
       if (!overlay || !overlay.isConnected) build();
       else if (theme) theme.ensure(doc);
       overlay.setAttribute('data-theme', themeName());
+      applyCustomization();
       if (!overlay.open) {
         try { overlay.showModal(); } catch (error) { overlay.setAttribute('open', ''); }
       }
@@ -1523,6 +1652,7 @@
         /* 设置被别处改了（斜杠命令、插件、助手自己）时，底栏跟着更新。 */
         unsubscribe.push(agent.onChange(function (reason) {
           if (!overlay || !overlay.open) return;
+          if (reason === 'settings') applyCustomization();
           if (reason === 'settings' || reason === 'probe') refreshFoot();
           if (reason === 'run' && !running) refreshThreads();
         }));
@@ -1565,7 +1695,7 @@
     }
 
     return {
-      open: open, close: close, dispose: dispose, requestMoreRounds: requestMoreRounds, refreshThreads: refreshThreads,
+      open: open, close: close, dispose: dispose, inspect: inspect, requestMoreRounds: requestMoreRounds, refreshThreads: refreshThreads,
       isOpen: function () { return !!(overlay && overlay.open); },
       /* 状态浮窗要知道的三件事：窗口的外框（开着时它停靠在里面）、当前在哪一页、用的哪套主题。 */
       shell: function () { return overlay && overlay.open ? $('.ra-shell') : null; },

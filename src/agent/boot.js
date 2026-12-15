@@ -94,6 +94,10 @@
     agent = modules.createAgent(env, llm, kit, memory, {
       history: history, registry: registry, vfs: vfs, journal: journal, connectors: connectors, settingsIo: settingsIo, apiTier: legacy.apiTier,
       requestMoreRounds: function (request) { return ui ? ui.requestMoreRounds(request) : 0; },
+      packState: function (name) {
+        var status = runtime && runtime.status(name);
+        return status ? { enabled: status.enabled, panel: panelState(name) } : null;
+      },
       envLines: function () { return [web ? web.brief() : '', mcp ? mcp.brief() : '', companion.brief()]; }
     });
     mcp = modules.createMcp(env, kit, {
@@ -161,11 +165,18 @@
     if (director) runtime.register(modules.directorSkillPackage(director, jobs));
     /* 防剧透确认框：导演页那四处与 Skill 页「数据」卡共用一个；解锁只对当前聊天、这次页面会话有效。 */
     var spoiler = modules.createSpoilerGate ? modules.createSpoilerGate(env, kit, { theme: modules.readerTheme }) : null;
+    function panelState(name) {
+      return packDock ? { shown: packDock.shown(name), visible: packDock.visible(name), custom: packDock.custom(name), why: packDock.why(name) } : null;
+    }
     var removeSkillEntries = modules.installSkillEntries(runtime, registry, env, kit, {
       /* skill_status 附上前端此刻收到的数据（ReaderPack.state），助手写自定义前端时照着它来。 */
-      frontend: function (name) { return packDock ? packDock.view(name) : null; }
+      frontend: function (name) { return packDock ? packDock.view(name) : null; },
+      panel: panelState
     });
+    var customization = modules.installAssistantSpace(vfs, agent, runtime, function () { return packDock; },
+      function () { return ui ? ui.inspect() : { open: false }; });
     ui = modules.createAgentUi(env, kit, agent, memory, llm, {
+      customization: customization,
       updates: updates,
       netUi: function (panel) { return modules.createNetUi(env, kit, agent, { net: net, secrets: secrets, mcp: mcp, companion: companion, web: web }, panel); },
       director: director, jobs: jobs, skills: runtime, knowledge: skills, spoiler: spoiler,

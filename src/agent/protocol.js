@@ -168,13 +168,13 @@
         }
       } else {
         args[param.name] = typeof value === 'string' ? value : JSON.stringify(value);
-        if (param.required && !String(args[param.name]).trim()) return { error: '缺少必填参数 ' + param.name };
+        if (param.required && !param.allowEmpty && !String(args[param.name]).trim()) return { error: '缺少必填参数 ' + param.name };
       }
     }
     return { args: args };
   }
 
-  function serializeResult(value, cap) {
+  function serializeResult(value, cap, overflow) {
     var body;
     if (typeof value === 'string') body = value;
     else {
@@ -182,6 +182,16 @@
       catch (error) { body = String(value); }
     }
     if (body.length <= cap) return body;
+    if (overflow) {
+      var json = value !== null && typeof value === 'object' && /^[\[{]/.test(body);
+      var path = overflow(body, json);
+      var fields = json && !Array.isArray(value) ? Object.keys(value).slice(0, 16).join('、').slice(0, 180) : '';
+      var hint = '\n…（本任务内可 read 或 grep 全文 ' + path + '，共 ' + body.length + ' 字。'
+        + (json ? '可加 #/字段 定位。' : '') + (fields ? '顶层字段 ' + fields + '。' : '') + '）';
+      var end = Math.max(0, Math.min(cap - hint.length, 2400));
+      if (/[\uD800-\uDBFF]/.test(body.charAt(end - 1))) end--;
+      return body.slice(0, end) + hint;
+    }
     return body.slice(0, cap) + '\n…（结果共 ' + body.length + ' 字，已截断。需要其余部分请用该工具的 offset / limit / path 等参数分段读取）';
   }
 
@@ -267,9 +277,84 @@
     return body.length <= 240 && !/[？?]/.test(body) && WILL_MARK.test(body);
   }
 
+  /* 仅在明确交付操作结果时核对证据。教学、转述、文案创作和正常问答照常交付。 */
+  var DELIVERED = /(?:已(?:经)?|成功)[^。！？\n，,]{0,54}?(?:改为|改成|修改|更新|写入|写好|保存|删除|新建|创建|添加|安装|启用|关闭|开启|生效|可用|部署|调整|替换|设为|设置好|应用|配置好|全部完成)|(?:改|写|装|设置|调整|配置)好了|\b(?:i(?:'ve| have)?|successfully) (?:updated|changed|saved|installed|enabled|deleted|created)\b/i;
+  var INCOMPLETE = /未能|没有|未获|未执行|尚未|未成功|无法|失败|未通过|拒绝|未生效|待确认|未保存|还需|保持原样|未写入|未修改|could not|failed to/i;
+  var EDIT_REQUEST = /改为|改成|修改|调整|更新|添加|写入|保存|删除|新建|创建|安装|启用|禁用|关闭|开启|替换|设为|应用到|\b(?:change|update|save|remove|install|enable|delete)\b/i;
+  var DISCUSSION = /怎么|如何|示例|假设|如果|能否|能不能|是否|讲解|解释|翻译|改写|润色|模拟|只说|只需回复|不要操作|这句话|这段话|文案|[?？]$|\b(?:how|example|translate|explain)\b/i;
+  var EDIT_TARGET = /世界书|行为包|卡片|角色卡|预设|楼层|记忆|变量|快捷|按钮|面板|界面|主题|助手|正则|脚本|配置|文件|设置|插件|\w+:\/|(?:把|将).{1,48}改[成为]|\b(?:file|setting|theme|plugin)\b/i;
+  var DONE_ONLY = /^(?:好的?[，,。！\s]*)?(?:已经?|全部|都)?(?:完成了?|搞定了?|弄好了?|处理好了?|done|all set)[。.!！\s]*$/i;
+
+  var PANEL_SHOWN = /(?:面板|悬浮球|浮窗).{0,12}(?:已(?:经)?(?:显示|可见|挂载)|成功显示)|已(?:经)?显示(?:了)?(?:面板|悬浮球|浮窗)/;
+
+  /* 清单校验只证明能加载。核对明确的启用、显示声明时再查一次运行时，不额外请求模型。 */
+  function packIssue(text, writes, packs, stateOf, all) {
+    var show = PANEL_SHOWN.test(text);
+    var enable = /(?:已(?:经)?|成功)[^。！？\n，,]{0,30}启用(?!后|时)|\b(?:have |successfully )?enabled\b/i.test(text);
+    if (!stateOf || !(show || enable)) return null;
+    var names = new Set(packs.keys());
+    writes.forEach(function (s) {
+      var m = s.ok && s.args && /^assistant:\/?packs\/([a-z0-9-]+)\.json(?:#|$)/.exec(s.args.path);
+      if (m) names.add(m[1]);
+    });
+    /* 有多个包且只提到其中一项时，按点名的包核对。 */
+    for (var name of names) {
+      if (names.size > 1 && !all && !text.includes(name)) continue;
+      var state = stateOf(name);
+      if (!state) continue;
+      var hint = '通过 assistant:/packs/' + name + '.json 设置 enabled 和 shown，按需用 skill_status 核对。';
+      if (!state.enabled) return { reason: '行为包 ' + name + ' 已保存，当前聊天尚未启用。', hint: hint };
+      var panel = state.panel;
+      if (show && !(panel && panel.shown && panel.visible && !panel.why)) {
+        return { reason: '行为包 ' + name + ' 已启用，面板入口尚未显示。' + (panel && panel.why || ''), hint: hint };
+      }
+    }
+    return null;
+  }
+
+  function deliveryIssue(input, answer, steps, packState) {
+    var text = String(answer || '').replace(/```[\s\S]*?```|「[^」]*」|“[^”]*”/g, '').trim();
+    var done = DONE_ONLY.test(text);
+    if ((!done && !DELIVERED.test(text) && !PANEL_SHOWN.test(text)) || INCOMPLETE.test(text)) return null;
+    var writes = steps.filter(function (s) { return ['write','danger','note'].includes(s.tier); });
+    /* 清单和资源可分次写入。按包名看最后一次重载，按具体目标看最后一次操作。 */
+    var packs = new Map(), targets = new Map();
+    writes.forEach(function (step) {
+      var a = step.args || {};
+      (step.validation || []).forEach(function (row) { packs.set(row.skill, row); });
+      targets.set(a.path || (step.name === 'skill_run' ? step.name + '/' + a.name + '/' + a.action : step.name), step);
+    });
+    var bad = Array.from(packs.values()).find(function (row) { return !row.ok; });
+    var failed = Array.from(targets.values()).filter(function (step) { return !step.ok && !step.saved; });
+    var denied = failed.some(function (s) { return s.denied; });
+    var all = done || /全部|全都|均已|都已|都(?:改|写|装|设置|调整|配置)好了|一并|\ball\b/i.test(text);
+    if (bad && (all || /行为包|面板|技能|skill|可用/i.test(text))) {
+      return { denied: denied, reason: bad.skill + ' 文件已保存，行为包校验未通过。' + (bad.errors || []).map(function (e) { return e.path + ' ' + e.message; }).join('，').slice(0, 220) };
+    }
+    var success = writes.some(function (s) { return s.ok; });
+    if (failed.length) {
+      var last = failed[failed.length - 1];
+      if (success) {
+        var named = failed.find(function (s) { return s.args && s.args.path && text.includes(s.args.path); });
+        if (!all && !named) return null;
+        last = named || last;
+      }
+      var prefix = success ? '部分操作已完成。' : '';
+      var path = (last.args || {}).path || last.name;
+      if (last.denied) return { denied: true, reason: prefix + '对 ' + path + ' 的修改未执行。' };
+      var detail = String(last.summary || '');
+      return { denied: denied, reason: prefix + '以下修改尚未核实。' + (detail.includes(path) ? detail : path + ' ' + detail) };
+    }
+    if (writes.length) return packIssue(text, writes, packs, packState, all);
+    if (steps.some(function (s) { return s.tier === 'net' && s.ok; })) return null;
+    var task = String(input || '').trim();
+    if (!EDIT_REQUEST.test(task) || DISCUSSION.test(task) || !EDIT_TARGET.test(task)) return null;
+    return { reason: '本轮还没有执行写入，修改尚未核实。' };
+  }
+
   modules.agentProtocol = {
     parse: parseToolCalls, coerce: coerceArgs, serialize: serializeResult, resultBlock: resultBlock, callBlock: callBlock,
-    toolSchema: toolSchema, nativeArgs: nativeArgs, stalled: stalled, TEXT_FORMAT: TEXT_FORMAT
+    toolSchema: toolSchema, nativeArgs: nativeArgs, stalled: stalled, deliveryIssue: deliveryIssue, TEXT_FORMAT: TEXT_FORMAT
   };
   modules.parseAgentToolCalls = parseToolCalls;
   modules.coerceAgentArgs = coerceArgs;

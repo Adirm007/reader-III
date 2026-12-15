@@ -18,11 +18,11 @@ description: 编写、修改与调试 Reader-III Skill 行为包：ws:/skills/<�
 
 ## 2. 标准工作流
 
-1. **打开工具箱**：先调用 `toolbox` 打开 `skills` 工具箱，获取 `skill_list`、`skill_validate`、`skill_status`、`skill_run`。
+1. **查看现有工具**。已有 `skill_list`、`skill_validate`、`skill_status`、`skill_run` 时直接用。需要加载时，调用 `toolbox` 打开 `skills` 工具箱，可与读取资料同批进行。
 2. **先核对现状**：修改已有包时先 `read` `ws:/skills/<name>/skill.json` 与相关文件；需要参考其他包时先 `skill_list`。
-3. **按顺序写文件**：先写 `prompts/*.md`、`scripts/*.js`、`data/*`、`SKILL.md`，**最后写 `skill.json`**（确保重载时依赖文件已齐）。写入前也可用 `skill_validate` 预检 JSON。
-4. **看校验报告并改完**：每次向 `ws:/skills/<name>/` 写入后，运行时会立刻热重载，并在工具结果末尾附上校验 JSON `[{"skill","ok","errors":[{"path","message"}]}]`。若 `ok` 为 `false`，必须按 `errors` 中的 `path` 与 `message` 继续修正，直到 `ok: true`。
-5. **试跑与交付**：先调用 `skill_run` 并设 `dryRun: true` 试跑（不会真实写入、注入或改变量）；若需真实运行且会改动聊天/世界书/变量，先征得用户同意。新包的 `defaults.enabled` 应保持 `false`，完成后告知用户包名、文件路径与用途，让用户在「Skill」页或通过 `/skill3 on <名>` 开启。
+3. **按顺序写文件**。先写 `prompts/*.md`、`scripts/*.js`、`data/*`、`ui/*` 和 `SKILL.md`，最后写 `skill.json`，让重载时依赖文件已齐。写入前也可用 `skill_validate` 预检 JSON。
+4. **核对校验报告**。写完清单时，工具会附上最新校验结果。`ok` 为 `false` 时，文件仍已保存，按 `errors` 中的 `path` 和 `message` 定点修正，核对最新报告。
+5. **试跑与交付**。新包用 `defaults.enabled: false`，先用 `skill_run` 的 `dryRun: true` 试跑。用户要直接用时，写 `assistant:/packs/<名>.json` 为 `{"enabled":true}` 开启当前聊天，需要显示面板时加 `"shown":true`，再用 `skill_status` 核对启用状态和面板。用户要草稿或试跑时保持原开关。新增主窗口按钮、调整界面和工作指令可读 `assistant:/README.md`。
 
 ## 3. `skill.json` 顶层字段
 
@@ -98,9 +98,9 @@ description: 编写、修改与调试 Reader-III Skill 行为包：ws:/skills/<�
 
 ## 6. 提示词、模板与上下文变量
 
-- **提示词部件（`system[]` / `user[]`）**：支持字符串模板、`@skill`（本包 `SKILL.md` 去 frontmatter 正文）、`@knowledge:<名>`（缺时警告跳过，`required: true` 报错）、`@file:prompts/x.md`、`{ label, text }`（`text` 为空整块跳过）。**固定指令放 `system[]` 以命中前缀缓存，动态输入放 `user[]`**；编写步骤提示词或注入正文的文本时避免“粉红大象效应”，正向写清目标与格式即可，不要浪费 token 去禁止模型本来就不会做、做不了或已由 schema 与步骤契约兜底的事。
+- **提示词部件（`system[]` / `user[]`）**：支持字符串模板、`@skill`（本包 `SKILL.md` 去 frontmatter 正文）、`@knowledge:<名>`（缺时警告跳过，`required: true` 报错）、`@file:prompts/x.md`、`{ label, text }`（`text` 为空整块跳过）。固定指令放 `system[]` 以复用前缀缓存，动态输入放 `user[]`。提示词和注入正文按目标、依据、交付格式正向表述，结构约束交给 schema 与步骤契约。
 - **模板与表达式**：`${表达式}` 求值；整串仅一个表达式时保留原类型（对象/数组/数字/布尔）；`$${` 输出字面 `${`。支持 `.` `[]` 算术 比较 逻辑 `?:` `??` `in`，禁止原型键。内置函数：`len`、`clip`、`join`、`split`、`lines`、`json`、`parse_json`、`lower`、`upper`、`trim`、`replace`、`match`、`now`、`date`、`floor`、`hash`、`files.exists`、`ledger.unprocessed`。
-- **严禁使用酒馆宏或 EJS**：不要在 `skill.json` 或提示词里写双花括号宏或尖括号百分号模板（运行时会自动失活），主角名请用 `${user.name}`。
+- **插入动态值**。清单和提示词使用行为包的模板语法，例如主角名写作 `${user.name}`。
 - **上下文变量**：`trigger`（`on`,`type`,`floor`,`userInput`,`userFloor`,`ai`,`hash`,`swipe`,`group`,`speaker`,`round`,`event`,`data`）、`chat`（`key`,`hash`,`name`）、`card`（`hash`,`name`）、`user`（`name`）、`settings`、`state`、`vars`、`steps`、`input`、`prompt`（`length`）、`storage`（`root`,`global`,`card`,`chat`,`run`）、`skill`（`name`,`title`,`body`）、`now`。
 - **`agent` 步骤私有工作台**：声明 `workspace: ["notes", ...]` 后模型获得 `draft_read`/`draft_write`/`draft_edit`/`draft_check`。工作台仅用于跨轮次与跨断点暂存草稿，**最终交付仍从模型的最终回复解析**，不会自动把槽位拼进结果，须在提示词里写清。
 
@@ -171,4 +171,4 @@ iframe 里有全局对象 `ReaderPack`：
 - `ReaderPack.act(id, input)`：运行本包 `actions[]` 里的动作，返回 Promise（成功给结果，失败给 Error）。清单里 `confirm: true` 的动作由宿主先弹二次确认；动作照常走运行时的权限、确认与改动记录；同一时间只跑一个。
 - `ReaderPack.fold()`：收起成悬浮球；`ReaderPack.openSkill()`：打开本包的「Skill」页。iframe 高度随 `<body>` 内容自动调整，超出时面板内滚动。
 
-写完后用 `skill_status` 查看返回里的 `frontend`：那就是面板此刻收到的 `ReaderPack.state`，照着它的实际字段写渲染。内置的代码型包（导演除外，它有自己的页面）也可以在同名目录的 `ui/` 下放这几份文件换外观（不需要 `skill.json`），数据与可用动作同样以 `skill_status` 的 `frontend` 为准；删除 `ui/` 目录即恢复原样。
+写完后用 `skill_status` 核对 `panel` 的显隐与实际可见性，并查看 `frontend` 中的动作和状态。模型收到的状态只保留一份 `frontend.state`，面板仍能读取相同的 `data["state.json"]`。写 `assistant:/packs/<名>.json` 为 `{"enabled":true,"shown":true}` 可在当前聊天启用并显示面板。内置代码包也可换用同名目录下的 `ui/` 文件，单卷群像导演使用自己的页面。

@@ -13,6 +13,7 @@
    *     list(segs, { offset, limit }) → { items: [{ name, dir, size, note }], total },
    *     read(segs) → string | null（不存在）,
    *     write(segs, text), remove(segs),
+   *     verification(segs) → 'json'（结构相等）| 'patch'（只核对提交的字段）| 'text'（默认，原文相等）,
    *     bulk(segs) → [{ path, text }]   检索用的快速通道，省略时按 list / read 递归,
    *     grep(segs, pattern, { flags, context, limit, signal }) → { hits, total, files, scanned } | null
    *                                     整个检索交给挂载点自己做（设备上的目录在伴侣那边检索，不把文件一个个搬过来）；返回 null 时走默认办法 }
@@ -64,6 +65,7 @@
     }
     var last = parts[parts.length - 1];
     if (/^(?:__proto__|constructor|prototype)$/.test(last)) throw new Error('路径里有不允许的键名');
+    if (Array.isArray(current) && !/^(0|[1-9]\d*)$/.test(last)) throw new Error('数组使用从 0 开始的下标，追加一项可写入 /-');
     if (remove) { if (Array.isArray(current)) current.splice(Number(last), 1); else delete current[last]; }
     else current[last] = value;
     return doc;
@@ -71,6 +73,35 @@
 
   function numbered(lines, start) {
     return lines.map(function (line, index) { return String(start + index).padStart(5, ' ') + '\t' + line; }).join('\n');
+  }
+
+  function sameValue(expected, actual, patch) {
+    if (expected === actual) return true;
+    if (!expected || !actual || typeof expected !== 'object' || typeof actual !== 'object' || Array.isArray(expected) !== Array.isArray(actual)) return false;
+    var keys = Object.keys(expected);
+    return (patch || keys.length === Object.keys(actual).length) && keys.every(function (key) {
+      return Object.prototype.hasOwnProperty.call(actual, key) && sameValue(expected[key], actual[key], false);
+    });
+  }
+
+  /* 撤销记录保存实际结果，即使只写进了一部分也能恢复。验收另与目标内容核对。 */
+  function matchesWrite(target, parsed, expected, actual) {
+    if (expected === actual) return true;
+    if (actual == null) return false;
+    var mode = typeof target.verification === 'function' ? target.verification(parsed.segs) : 'text';
+    if (!parsed.pointer && mode === 'text') return false;
+    try {
+      var want = JSON.parse(expected), got = JSON.parse(actual);
+      if (parsed.pointer) {
+        var left = pointerGet(want, parsed.pointer), right = pointerGet(got, parsed.pointer);
+        return left.found && right.found && sameValue(left.value, right.value, false);
+      }
+      return sameValue(want, got, mode === 'patch');
+    } catch (_) { return false; }
+  }
+
+  function mismatch(path, unchanged) {
+    return Object.assign(new Error(path + ' 回读与目标不符，' + (unchanged ? '内容仍是原样' : '请按现状核对差异') + '。'), { code: 'verification_failed' });
   }
 
   function createVfs(deps) {
@@ -138,28 +169,54 @@
       var lines = text.split('\n');
       var offset = Math.max(1, Math.trunc(Number(options && options.offset) || 1));
       var limit = Math.max(1, Math.min(2000, Math.trunc(Number(options && options.limit) || 200)));
-      var cap = Math.max(1000, Number(options && options.cap) || 12000);
+      var cap = Math.max(128, Number(options && options.cap) || 12000);
       var slice = lines.slice(offset - 1, offset - 1 + limit);
       /* 单行极长（压成一行的脚本）时按字符再切，行号后标出列范围。 */
-      var body = '', used = 0, shown = 0;
+      var body = '', shown = 0, nextColumn = 0;
       for (var index = 0; index < slice.length; index += 1) {
         var line = slice[index];
         var column = index === 0 ? Math.max(0, Math.trunc(Number(options && options.column) || 0)) : 0;
-        var room = cap - used;
-        if (room <= 0) break;
+        var label = (body ? '\n' : '') + String(offset + index).padStart(5, ' ');
+        var room = cap - body.length - label.length - 1;
+        if (column || line.length > room) room -= 3 * String(Math.max(column, line.length)).length + 4;
+        if (room < 1) break;
+        if (column + room < line.length && /[\uD800-\uDBFF]/.test(line.charAt(column + room - 1))) room--;
+        if (!room) break;
         var piece = line.slice(column, column + room);
         var partial = column > 0 || piece.length < line.length - column;
-        body += (body ? '\n' : '') + String(offset + index).padStart(5, ' ') + (partial ? '[' + column + '-' + (column + piece.length) + '/' + line.length + ']' : '') + '\t' + piece;
-        used += piece.length + 1;
+        body += label + (partial ? '[' + column + '-' + (column + piece.length) + '/' + line.length + ']' : '') + '\t' + piece;
+        if (column + piece.length < line.length) { nextColumn = column + piece.length; break; }
         shown += 1;
-        if (partial && piece.length < line.length - column) { shown -= 1; break; }
       }
       var next = offset + shown;
       var more = next <= lines.length;
       return {
         text: body, totalLines: lines.length, totalChars: text.length, from: offset, to: next - 1,
-        more: more ? '还有内容：共 ' + lines.length + ' 行 / ' + text.length + ' 字。继续读用 offset=' + next + (slice[shown] !== undefined && slice[shown].length > cap ? '（这一行很长，可加 column=字符位置 分段读，或直接用 grep 定位）' : '') : ''
+        more: more ? '还有内容：共 ' + lines.length + ' 行 / ' + text.length + ' 字。继续读用 offset=' + next + (nextColumn ? ' column=' + nextColumn : '') : ''
       };
+    }
+
+    /* 保存失败的宿主也可能写进了一部分。已有镜像时照常回读，保留真实改动及冲突检测。 */
+    async function applyChange(parsed, target, run, checkContext, recordPath, original, mutation, expected, leaf) {
+      if (journal && run) await journal.capture(run, recordPath, original == null ? null : original);
+      if (checkContext) checkContext();
+      var failure;
+      try { await mutation(); } catch (error) { failure = error; }
+      var verified = !!(run || checkContext || expected == null) && typeof target.read === 'function';
+      var after;
+      try { after = verified ? await target.read(parsed.segs) : expected; }
+      catch (readError) { throw failure || readError; }
+      if (journal && run) {
+        var snapshot = after;
+        if (leaf && after != null) {
+          var field = pointerGet(JSON.parse(after), parsed.pointer);
+          snapshot = field.found ? String(field.value) : null;
+        }
+        await journal.settle(run, recordPath, snapshot, verified && snapshot === original);
+      }
+      if (!failure || (verified && after !== original)) notify(parsed, after == null);
+      if (failure) throw failure;
+      return { verified: verified, after: after };
     }
 
     async function writeRaw(parsed, target, text, run, checkContext) {
@@ -169,6 +226,14 @@
       if (parsed.pointer) {
         var doc;
         try { doc = before === null || before === undefined ? {} : JSON.parse(before); } catch (error) { throw new Error('这个文件不是 JSON，不能用 # 指针写入'); }
+        /* 在现有数组末尾加一项。写入前解析成实际下标，后续回读核对同一位置。 */
+        if (parsed.pointer.endsWith('/-')) {
+          var parent = pointerGet(doc, parsed.pointer.slice(0, -2));
+          if (Array.isArray(parent.value)) {
+            var index = parent.value.length;
+            parsed = Object.assign({}, parsed, { pointer: parsed.pointer.slice(0, -1) + index, canonical: parsed.canonical.slice(0, -1) + index });
+          }
+        }
         var existing = pointerGet(doc, parsed.pointer);
         var value;
         if (existing.found && typeof existing.value === 'string') value = text;
@@ -186,13 +251,10 @@
         before != null && (!existing.found || typeof existing.value === typeof value && typeof value !== 'object');
       var recordPath = leaf ? parsed.canonical : basePath;
       var original = leaf ? (existing.found ? String(existing.value) : null) : before;
-      if (journal && run) await journal.capture(run, recordPath, original == null ? null : original);
-      if (checkContext) checkContext();
-      await target.write(parsed.segs, next);
-      if (journal && run) await journal.settle(run, recordPath, leaf ? await readText(recordPath) :
-        typeof target.read === 'function' ? await target.read(parsed.segs) : next);
-      notify(parsed, false);
-      return { path: parsed.canonical, created: before === null || before === undefined, chars: String(text).length };
+      var saved = await applyChange(parsed, target, run, checkContext, recordPath, original,
+        function () { return target.write(parsed.segs, next); }, next, leaf);
+      if (saved.verified && !matchesWrite(target, parsed, next, saved.after)) throw mismatch(parsed.canonical, before === saved.after);
+      return { path: parsed.canonical, created: before === null || before === undefined, chars: String(text).length, verified: saved.verified };
     }
 
     async function write(path, text, run, checkContext) {
@@ -206,24 +268,22 @@
       if (parsed.pointer) {
         var before = await target.read(parsed.segs);
         if (before === null || before === undefined) throw new Error('没有这个文件：' + path);
-        var doc = pointerSet(JSON.parse(before), parsed.pointer, undefined, true);
+        var doc = JSON.parse(before);
+        if (!pointerGet(doc, parsed.pointer).found) throw new Error('没有这个字段：' + path);
+        pointerSet(doc, parsed.pointer, undefined, true);
         var basePath = parsed.mount + ':/' + parsed.segs.map(enc).join('/');
-        if (journal && run) await journal.capture(run, basePath, before);
-        if (checkContext) checkContext();
-        await target.write(parsed.segs, JSON.stringify(doc, null, 1));
-        if (journal && run) await journal.settle(run, basePath, await target.read(parsed.segs));
-        notify(parsed, false);
-        return { path: parsed.canonical, removed: true };
+        var after = (await applyChange(parsed, target, run, checkContext, basePath, before,
+          function () { return target.write(parsed.segs, JSON.stringify(doc, null, 1)); }, null)).after;
+        if (after == null || !sameValue(doc, JSON.parse(after), false)) throw mismatch(parsed.canonical, before === after);
+        return { path: parsed.canonical, removed: true, verified: true };
       }
       if (target.readonly || typeof target.remove !== 'function') throw new Error(parsed.mount + ': 这里不能删除');
       var old = typeof target.read === 'function' ? await target.read(parsed.segs) : null;
       if (old === null || old === undefined) throw new Error('没有这个文件：' + path);
-      if (journal && run) await journal.capture(run, parsed.canonical, old);
-      if (checkContext) checkContext();
-      await target.remove(parsed.segs);
-      if (journal && run) await journal.settle(run, parsed.canonical, null);
-      notify(parsed, true);
-      return { path: parsed.canonical, removed: true };
+      var remaining = (await applyChange(parsed, target, run, checkContext, parsed.canonical, old,
+        function () { return target.remove(parsed.segs); }, null)).after;
+      if (remaining != null) throw mismatch(parsed.canonical, old === remaining);
+      return { path: parsed.canonical, removed: true, verified: true };
     }
 
     /* 精确替换。old 必须在文件里恰好出现一次（all=true 时替换全部）。 */
@@ -245,60 +305,87 @@
       return outcome;
     }
 
-    async function collect(path, budget) {
+    /* 目录分批遍历，逐个交给 grep。保留当前目录的文件名用于识别重复分页，正文读完即可释放。 */
+    async function* searchFiles(path, scan) {
       var parsed = parsePath(path), target = provider(parsed);
-      if (typeof target.bulk === 'function') {
-        var fast = await target.bulk(parsed.segs);
-        if (fast) return fast;
+      if (parsed.pointer) {
+        var field = await readText(path);
+        if (field != null) yield { path: parsed.canonical, text: field };
+        return;
       }
-      var single = typeof target.read === 'function' ? await Promise.resolve().then(function () { return target.read(parsed.segs); }).catch(function () { return null; }) : null;
-      if (single !== null && single !== undefined) return [{ path: parsed.canonical, text: String(single) }];
-      var output = [];
+      if (typeof target.bulk === 'function') {
+        var fast = await target.bulk(parsed.segs, scan);
+        if (fast) { scan.total = fast.length; yield* fast; return; }
+      }
+      var single, failedRead = false;
+      try { if (typeof target.read === 'function') single = await target.read(parsed.segs); }
+      catch (_) { failedRead = true; }
+      if (single != null) { yield { path: parsed.canonical, text: String(single) }; return; }
       var queue = [parsed.canonical];
-      while (queue.length && output.length < budget.files) {
-        if (budget.signal && budget.signal.aborted) break;
-        var dir = queue.shift();
-        var listing = await list(dir, { offset: 0, limit: 2000 }).catch(function () { return { items: [] }; });
-        for (var index = 0; index < listing.items.length && output.length < budget.files; index += 1) {
-          if (budget.signal && budget.signal.aborted) break;
-          var item = listing.items[index];
-          var child = dir.replace(/\/$/, '') + '/' + enc(item.name);
-          if (item.dir) { queue.push(child); continue; }
-          var text = await readText(child).catch(function () { return null; });
-          if (text !== null) output.push({ path: child, text: text });
+      for (var at = 0; at < queue.length; at++) {
+        var dir = queue[at], offset = 0, names = new Set();
+        while (!scan.signal || !scan.signal.aborted) {
+          var listing;
+          try { listing = await list(dir, { offset: offset, limit: 500 }); }
+          catch (_) { scan.missed(dir); break; }
+          var start = names.size;
+          for (var item of listing.items) {
+            if (scan.signal && scan.signal.aborted) return;
+            if (names.has(item.name)) continue;
+            names.add(item.name);
+            var child = dir.replace(/\/$/, '') + '/' + enc(item.name);
+            if (item.dir) { queue.push(child); continue; }
+            if (scan.remaining <= 0) { scan.limited = true; return; }
+            var text;
+            try { text = await readText(child); } catch (_) { text = null; }
+            if (text !== null) yield { path: child, text: text };
+            else scan.missed(child);
+          }
+          offset += listing.items.length;
+          if (offset >= listing.total || listing.total == null) {
+            if ((at === 0 && failedRead && !offset) || names.size < listing.total) scan.missed(dir);
+            break;
+          }
+          if (names.size === start) { scan.missed(dir); break; }
           var pause = breathe();
           if (pause) await pause;
         }
+        if (scan.signal && scan.signal.aborted) return;
       }
-      return output;
     }
 
     /* 在一个文件或一棵目录里检索。pattern 是正则（写错时按字面量找）。 */
     async function grep(path, pattern, options) {
       var opts = options || {};
-      var flags = String(opts.flags || 'i').replace(/[^imsu]/g, '');
+      var flags = Array.from(new Set(String(opts.flags || 'i').replace(/[^imsu]/g, ''))).join('');
       var expression;
       try { expression = new RegExp(String(pattern), flags); }
       catch (error) { expression = new RegExp(String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags); }
       var context = Math.max(0, Math.min(5, Math.trunc(Number(opts.context) || 0)));
       var limit = Math.max(1, Math.min(200, Math.trunc(Number(opts.limit) || 40)));
       var where = parsePath(path), owner = provider(where);
-      if (typeof owner.grep === 'function') {
+      if (!where.pointer && typeof owner.grep === 'function') {
         var delegated = await owner.grep(where.segs, String(pattern), { flags: flags, context: context, limit: limit, signal: opts.signal, canonical: where.canonical });
         if (delegated) return delegated;
       }
-      var files = await collect(path, { files: Math.max(1, Number(opts.maxFiles) || 600), signal: opts.signal });
+      var maxFiles = Math.max(1, Math.trunc(Number(opts.maxFiles) || Infinity));
+      var missing = 0, examples = [];
+      var scan = { signal: opts.signal, remaining: maxFiles, limited: false, missed: function (where) {
+        missing++;
+        if (examples.length < 3) examples.push(String(where).slice(0, 140));
+      } };
       var hits = [], total = 0, matchedFiles = 0, scanned = 0, aborted = false;
-      for (var index = 0; index < files.length; index += 1) {
-        var file = files[index];
+      for await (var file of searchFiles(path, scan)) {
         if (opts.signal && opts.signal.aborted) { aborted = true; break; }
+        if (scan.remaining <= 0) { scan.limited = true; break; }
+        scan.remaining--;
         scanned += 1;
-        if (!expression.test(file.text)) continue;
-        matchedFiles += 1;
+        var foundInFile = false;
         var lines = file.text.split('\n');
         for (var line = 0; line < lines.length; line += 1) {
           var found = expression.exec(lines[line]);
           if (!found) continue;
+          if (!foundInFile) { matchedFiles += 1; foundInFile = true; }
           total += 1;
           if (hits.length >= limit) continue;
           var textLine = lines[line];
@@ -309,7 +396,10 @@
           var block = file.path + ':' + (line + 1) + ': ' + excerpt;
           if (context) {
             var from = Math.max(0, line - context), to = Math.min(lines.length, line + context + 1);
-            block = file.path + '\n' + numbered(lines.slice(from, to).map(function (item) { return item.length > 300 ? item.slice(0, 300) + '…' : item; }), from + 1);
+            block = file.path + '\n' + numbered(lines.slice(from, to).map(function (item, at) {
+              if (from + at === line) return excerpt;
+              return item.length > 300 ? item.slice(0, 300) + '…' : item;
+            }), from + 1);
           }
           hits.push(block);
         }
@@ -317,7 +407,10 @@
         if (pause) await pause;
       }
       if (opts.signal && opts.signal.aborted) aborted = true;
-      return { hits: hits, total: total, files: matchedFiles, scanned: scanned, totalFiles: files.length, aborted: aborted };
+      var out = { hits: hits, total: total, files: matchedFiles, scanned: scanned, totalFiles: scan.total || scanned, aborted: aborted };
+      if (scan.limited || missing) out.incomplete = (scan.limited ? '已达到扫描上限 ' + maxFiles + '。' : '')
+        + (missing ? '有 ' + missing + ' 处未能完整读取，包括 ' + examples.join('、') + '。' : '');
+      return out;
     }
 
     return {
@@ -334,6 +427,36 @@
     };
   }
 
+  /* 超出单次回传预算的结果仅在当前任务内留存。用已有的 read / grep / JSON 指针
+   * 定位原文，复查时无需再次调用可能收费、改变状态或按时间变化的工具。 */
+  function createAgentResultFiles(vfs) {
+    var files = new Map();
+    vfs.mount({
+      id: 'result', title: '本任务超长工具结果', scope: 'workspace', readonly: true,
+      list: function (segs, options) {
+        if (segs.length) return [];
+        var start = options.offset || 0;
+        var items = Array.from(files, function (entry) {
+          return { name: entry[0], size: entry[1].body.length, note: entry[1].tool };
+        });
+        return { items: items.slice(start, start + (options.limit || 100)), total: items.length };
+      },
+      read: function (segs) {
+        var item = segs.length === 1 && files.get(segs[0]);
+        return item ? item.body : null;
+      }
+    });
+    return {
+      put: function (id, tool, body, json) {
+        var name = id + (json ? '.json' : '.txt');
+        files.set(name, { body: body, tool: tool });
+        return 'result:/' + name;
+      },
+      clear: function () { files.clear(); }
+    };
+  }
+
+  modules.createAgentResultFiles = createAgentResultFiles;
   modules.vfsNumbered = numbered;
   modules.vfsEnc = enc;
   modules.vfsDec = dec;

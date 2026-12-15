@@ -146,9 +146,19 @@
       return 'ws:/skills/' + name + (rel ? '/' + String(rel).split('/').map(enc).join('/') : '');
     }
 
+    /* 常驻目录用短索引，能力检索、知识管理页继续用完整说明。用户覆盖时采用用户自己的简介。 */
+    var brief = {
+      'tavern-anatomy': '酒馆资源路径与写法', debugging: '渲染、脚本、变量排错',
+      'ejs-prompt-template': 'EJS 提示词模板', mvu: 'MVU/MVUzod、Schema 与变量更新',
+      'lwb-variables': '小白X 2.0/3.0 变量', 'card-workflow': '制卡与试跑',
+      'connector-authoring': '接入插件', 'reader-iii': '助手设置、记忆、导演、Skill、排错',
+      'web-github': '联网、GitHub', mcp: 'MCP 接入与排错', device: '本机伴侣、浏览器、开发扩展',
+      'director-planner': '单卷群像导演编纲与重构', 'director-patrol': '场记巡检与简报',
+      'skill-authoring': '行为包、自动化、自定义前端面板'
+    };
     function registerBuiltin(item) {
       registry.registerSkill({
-        name: item.name, summary: item.summary, files: item.files || null, source: 'builtin',
+        name: item.name, summary: item.summary, brief: brief[item.name], files: item.files || null, source: 'builtin',
         load: async function () {
           var inline = inlineSkill(item.name);
           return parseFrontmatter(inline || await fetchText(base() + 'knowledge/' + item.name + '/SKILL.md')).body;

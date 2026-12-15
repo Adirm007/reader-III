@@ -322,6 +322,7 @@
 
     vfs.mount({
       id: 'wb', title: '世界书', hint: 'wb:/<书>/<条目> 是条目正文；<条目>.meta.json 是开关、触发词、位置等',
+      verification: function (segs) { return /\.meta\.json$/.test(segs[1]) ? 'patch' : 'text'; },
       scope: function (segs) {
         if (!segs.length) return 'tavern';
         var scopes = kit.worldbookScopes();
@@ -385,14 +386,17 @@
         var uid = found.entry.uid;
         await kit.updateWorldbook(segs[0], function (entries) { return entries.filter(function (entry) { return entry.uid !== uid; }); });
       },
-      bulk: async function (segs) {
+      bulk: async function (segs, scan) {
         if (segs.length > 1) return null;
         await kit.prepareWorldbooks();
         var books = segs.length ? [segs[0]] : kit.worldbookNames();
         var output = [];
         for (var index = 0; index < books.length; index += 1) {
           var entries;
-          try { entries = await kit.readWorldbook(books[index]); } catch (error) { continue; }
+          try { entries = await kit.readWorldbook(books[index]); } catch (error) {
+            if (scan && scan.missed) scan.missed('wb:/' + enc(books[index]));
+            continue;
+          }
           var names = uniqueNames(entries, entryName, entryId);
           entries.forEach(function (entry, at) { output.push({ path: 'wb:/' + enc(books[index]) + '/' + enc(names[at]), text: String(entry.content || '') }); });
         }
@@ -424,6 +428,7 @@
 
     vfs.mount({
       id: 'regex', title: '酒馆正则', hint: 'regex:/global|card/<名>/find.txt · replace.html · meta.json',
+      verification: function (segs) { return segs[2] === 'meta.json' ? 'patch' : 'text'; },
       scope: function (segs) { return segs[0] === 'card' ? 'card' : 'tavern'; },
       list: function (segs, options) {
         if (!segs.length) return page([{ name: 'global', dir: true, note: '全局正则' }, { name: 'card', dir: true, note: '当前角色卡的局部正则' }], options);
@@ -515,6 +520,7 @@
 
     vfs.mount({
       id: 'script', title: '酒馆助手脚本', hint: 'script:/global|card|preset/<名>/content.js · info.md · meta.json',
+      verification: function (segs) { return segs[2] === 'meta.json' ? 'patch' : 'text'; },
       scope: function (segs) { return segs[0] === 'card' ? 'card' : 'tavern'; },
       list: function (segs, options) {
         if (!segs.length) return page(Object.keys(SCRIPT_SCOPE).map(function (name) { return { name: name, dir: true }; }), options);
@@ -620,27 +626,50 @@
       return null;
     }
 
+    /* 有的宿主只接入了助手的读取接口，写入却由酒馆原生存储完成。记住实际写入的对象，
+     * 即使最后一个字段被删空，回读和撤销也不再拾起旧 getter 的内容。 */
+    var nativeWrites = new WeakSet();
+
+    function nativeVars(option) {
+      var context = ctx();
+      if (option.type === 'chat') return context.chatMetadata && context.chatMetadata.variables;
+      if (option.type === 'global') return context.extensionSettings && context.extensionSettings.variables && context.extensionSettings.variables.global;
+    }
     function readVars(option) {
       var get = kit.fn('getVariables');
+      if (option.type === 'chat' || option.type === 'global') {
+        var native = nativeVars(option);
+        if (!get) return native || {};
+        if (native && env.resolveFunction && !env.resolveFunction('replaceVariables')) {
+          if (nativeWrites.has(native)) return native;
+          return Object.assign({}, get(option) || {}, native);
+        }
+      }
       if (get) return get(option) || {};
-      var context = ctx();
-      if (option.type === 'chat') return context.chatMetadata && context.chatMetadata.variables || {};
-      if (option.type === 'global') return context.extensionSettings && context.extensionSettings.variables && context.extensionSettings.variables.global || {};
       throw new Error('读取这类变量需要酒馆助手');
     }
 
     async function writeVars(option, value) {
       var replace = kit.fn('replaceVariables');
-      if (replace) { await replace(value, option); return; }
+      if (replace) {
+        await replace(value, option);
+        if (env.resolveFunction && !env.resolveFunction('replaceVariables')) {
+          var native = nativeVars(option);
+          if (modules.isObject(native)) nativeWrites.add(native);
+        }
+        return;
+      }
       var context = ctx();
       if (option.type === 'chat' && context.chatMetadata) {
         context.chatMetadata.variables = value;
+        nativeWrites.add(value);
         if (typeof context.saveMetadata === 'function') await context.saveMetadata();
         return;
       }
       if (option.type === 'global' && context.extensionSettings) {
         context.extensionSettings.variables = context.extensionSettings.variables || {};
         context.extensionSettings.variables.global = value;
+        nativeWrites.add(value);
         if (typeof context.saveSettingsDebounced === 'function') context.saveSettingsDebounced();
         return;
       }
@@ -649,6 +678,7 @@
 
     vfs.mount({
       id: 'var', title: '变量', hint: 'var:/chat.json · global.json · character.json · message/<楼层|latest>.json · mvu.json（最新楼的 MVU 变量）；用 #/路径 取子树，如 var:/mvu.json#/stat_data/主角',
+      verification: function () { return 'json'; },
       scope: function (segs) { return segs[0] === 'global.json' ? 'tavern' : segs[0] === 'character.json' ? 'card' : 'chat'; },
       list: function (segs, options) {
         if (segs[0] === 'message') {
@@ -876,6 +906,7 @@
 
     vfs.mount({
       id: 'mem', title: '记忆（夜之洋）',
+      verification: function (segs) { return /\.meta\.json$/.test(segs[1]) ? 'patch' : 'text'; },
       hint: 'mem:/chat|ocean/<标题>.md 用户与助手的交流记忆 · <标题>.meta.json 类型、触发词、重要度、常驻；写一个新标题保存一条交流记忆',
       scope: function () { return 'chat'; },
       list: async function (segs, options) {

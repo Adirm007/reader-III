@@ -148,10 +148,19 @@
     }
 
     /* 写入后调用：记下写完的内容哈希，撤销时用来判断有没有被别处改过。 */
-    async function settle(run, path, after) {
+    async function settle(run, path, after, unchanged) {
       if (!run || !run.seen[path]) return;
       var record = await store.get('changes', run.seen[path]);
       if (!record) return;
+      /* 宿主静默忽略了这次操作。只撤掉刚为它新增的尾记录，保留同一路径此前已完成的修改。 */
+      if (unchanged && record.afterHash === null && record.seq === run.changes - 1 && !record.tooLarge && record.before === (after == null ? null : after)) {
+        await store.del('changes', run.seen[path]);
+        delete run.seen[path];
+        run.changes -= 1;
+        if (!run.changes) await store.del('runs', run.id);
+        else await persist(run);
+        return;
+      }
       record.afterHash = after === null || after === undefined ? '' : modules.hashText(after);
       await store.put('changes', run.seen[path], record);
     }

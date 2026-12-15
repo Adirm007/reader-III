@@ -113,6 +113,46 @@
     return '…' + source.slice(start);
   }
 
+  /* 响应里明确报告的用量。上下文估算另算，缺数的响应计入分母，绝不按零消耗展示。 */
+  function createUsageMeter() {
+    function empty() { return { responses: 0, reported: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; }
+    var total = empty(), stages = {}, attempts = 0, estimatedInput = 0;
+    function mainAttempt(tokens) {
+      attempts++;
+      estimatedInput += tokens;
+    }
+    function count(n) { return Number.isSafeInteger(n) && n >= 0 ? n : null; }
+    function record(stage, data) {
+      var raw = data || {}, details = raw.prompt_tokens_details || raw.input_tokens_details || {};
+      var cached = count(details.cached_tokens) || count(raw.cachedContentTokenCount) || count(raw.cache_read_input_tokens) || 0;
+      var created = count(raw.cache_creation_input_tokens) || 0;
+      var input = count(raw.prompt_tokens), output = count(raw.completion_tokens);
+      if (input == null && count(raw.promptTokenCount) != null) {
+        input = raw.promptTokenCount;
+        output = count(raw.candidatesTokenCount);
+        if (output != null) output += count(raw.thoughtsTokenCount) || 0;
+      } else if (input == null && count(raw.input_tokens) != null) {
+        /* 分列缓存的协议，input_tokens 只含普通输入。其他协议的 cached_tokens 是输入的一部分。 */
+        input = raw.input_tokens + (count(raw.cache_read_input_tokens) || 0) + created;
+        output = count(raw.output_tokens);
+      }
+      if (!stages[stage]) stages[stage] = empty();
+      [total, stages[stage]].forEach(function (row) {
+        row.responses++;
+        if (input == null || output == null) return;
+        row.reported++;
+        row.input += input; row.output += output;
+        row.cacheRead += cached; row.cacheWrite += created;
+      });
+    }
+    function snapshot() {
+      var copy = {};
+      Object.keys(stages).forEach(function (key) { copy[key] = Object.assign({}, stages[key]); });
+      return Object.assign({ stages: copy, mainRequests: attempts, estimatedMainInput: estimatedInput }, total);
+    }
+    return { record: record, mainAttempt: mainAttempt, snapshot: snapshot };
+  }
+
   function reportedWindow(error) {
     var match = /(?:maximum context length(?: is| of|:)?|context (?:window|limit)(?: size)?(?: is| of|:)?|maximum number of tokens allowed\s*\(?)\s*([\d,]{3,})\b/i.exec(error)
       || /tokens?\s*>\s*([\d,]{3,})\s*(?:maximum|max|tokens?)/i.exec(error);
@@ -264,7 +304,7 @@
 
   modules.agentKernel = {
     clampInt: clampInt, effortLevel: effortLevel,
-    tokenEstimate: tokenEstimate, messageSize: messageSize, createSizer: createSizer,
+    tokenEstimate: tokenEstimate, messageSize: messageSize, createSizer: createSizer, createUsageMeter: createUsageMeter,
     prefixLength: prefixLength, clipToTokens: clipToTokens,
     reportedWindow: reportedWindow, applyWindow: applyWindow,
     extractJson: extractJson, repairJson: repairJson,

@@ -71,6 +71,8 @@ async function main() {
   if (params.has('unbound')) {
     const answer = '这是无卡助手的回复。';
     const marker = 'reader-smoke-unbound-reload';
+    const layout = 'assistant:/ui.json', live = 'assistant:/live.json';
+    const customization = '把自己的标题改成墨湾书桌，再加一个写日记的草稿按钮。';
     await step('从魔法棒菜单进入无卡助手', async () => {
       const menu = await until(() => $('#reader-iii-menu'), 'Reader-III 入口');
       /* 别的脚本拿掉了 window.ReaderIII：入口从主包取回正在运行的同一个助手。 */
@@ -85,6 +87,46 @@ async function main() {
         await ask('测试无卡会话', [answer]);
         await until(() => agent.getHistory().some(turn => turn.text === answer), '回复存入历史');
       });
+      await step('在对话中定制助手，回读热更新后的真实窗口', async () => {
+        agent.saveSettings({ lite: false });
+        const before = await vfs.readText(layout);
+        sessionStorage.setItem(marker + '-before', before);
+        await ask(customization, [
+          [call('write', { path: layout + '#/title', content: '墨湾书桌' }),
+            call('write', { path: layout + '#/shortcuts/-', content: JSON.stringify({ label: '写日记', draft: '今日见闻' }) }),
+            call('read', { path: live })].join('\n'),
+          '已改好标题并添加按钮。'
+        ]);
+        const current = JSON.parse(await vfs.readText(live));
+        assert(current.title === '墨湾书桌' && current.shortcuts.at(-1) === '写日记', '对话修改没有应用');
+        assert(mock.llmCalls.at(-1).at(-1).content.includes('墨湾书桌'), '实际窗口结果没有回传');
+        assert($('#ra-foot-text').textContent.includes('累计输入约'), '缺少累计估算');
+        if (innerWidth <= 640) {
+          const bar = $('.ra-quick'), toggle = $('#ra-foot-toggle');
+          assert(bar.scrollWidth <= bar.clientWidth && bar.scrollHeight <= bar.clientHeight + 1, '新增的第五个快捷键被裁切');
+          assert(!$('#ra-foot-text').offsetHeight && toggle.offsetWidth, '手机底栏没有收起用量明细');
+          toggle.click();
+          assert($('#ra-foot-text').offsetHeight && toggle.getAttribute('aria-expanded') === 'true', '手机用量明细无法展开');
+          toggle.click();
+        }
+        const trace = $('#ra-log details.ra-trace');
+        assert(trace && !trace.open && trace.querySelectorAll('.ra-step[data-state="ok"]').length === 3, '连续成功的步骤没有收起');
+        trace.querySelector('summary').click();
+        assert(trace.open && trace.textContent.includes('回读一致'), '查看过程时丢失执行结果');
+        trace.querySelector('summary').click();
+        const record = (await agent.listRuns(10)).find(r => r.title === customization);
+        assert(record && record.changes === 1, '同一设置文件应只记一次');
+        sessionStorage.setItem(marker + '-run', record.id);
+        const old = trace.textContent;
+        await ask('再查一次标题和按钮', [
+          [call('read', { path: live + '#/title' }), call('read', { path: live + '#/shortcuts' }),
+            call('read', { path: 'assistant:/missing.json' })].join('\n'),
+          '标题是墨湾书桌，写日记按钮也在。'
+        ]);
+        const records = document.querySelectorAll('#ra-log .ra-trace');
+        assert(records.length === 2 && records[0].textContent === old && records[1].textContent.includes('墨湾书桌'), '第二轮步骤覆盖了上一轮的结果');
+        assert($('#ra-log > .ra-step[data-state="bad"]') && !$('#ra-log .ra-step[data-state="run"]'), '失败步骤折叠或执行状态未结束');
+      });
       if (!results.some(item => !item.ok)) {
         sessionStorage.setItem(marker, '1');
         location.reload();
@@ -94,6 +136,19 @@ async function main() {
       await step('刷新后恢复同一无卡会话及回复', async () => {
         await until(() => $('#ra-log')?.textContent.includes(answer), '无卡回复重载');
         assert(agent.getHistory().some(turn => turn.role === 'user' && turn.text === '测试无卡会话'), '未恢复用户消息');
+        assert($('#ra-foot-text').textContent.includes('上轮主请求') && agent.getHistory().at(-1)?.usage?.mainRequests >= 2, '刷新后未恢复上轮用量');
+      });
+      await step('刷新后定制与快捷动作仍在，撤销后旧布局即时恢复', async () => {
+        await until(() => $('#ra-text:not(:disabled)'), '等待助手恢复');
+        const current = JSON.parse(await vfs.readText(live));
+        assert(current.title === '墨湾书桌' && current.shortcuts.at(-1) === '写日记', '刷新后定制丢失');
+        const before = mock.llmCalls.length;
+        $('#reader-iii-agent .ra-quick button:last-child').click();
+        assert($('#ra-text').value === '今日见闻' && mock.llmCalls.length === before, '草稿快捷键未本地执行');
+        const undo = await agent.undo(sessionStorage.getItem(marker + '-run'));
+        assert(undo.restored.includes(layout) && !undo.conflicts.length, '刷新后撤销失败 ' + JSON.stringify(undo));
+        assert(await vfs.readText(layout) === sessionStorage.getItem(marker + '-before'), '撤销未恢复旧设置');
+        assert($('.ra-name b').textContent !== '墨湾书桌' && $('#ra-text').value === '今日见闻', '撤销未热更新或丢失了草稿');
       });
     }
     const failures = report();
@@ -133,6 +188,52 @@ async function main() {
     assert($('#ra-tool-mode[data-mode="native"], #ra-tool-mode[data-mode="text"], #ra-tool-mode[data-mode="none"]'), '底栏没有显示工具调用方式');
     assert(document.documentElement.scrollWidth <= window.innerWidth + 1, '页面出现了横向滚动');
     return `${Math.round(rect.width)}×${Math.round(rect.height)} @ ${window.innerWidth}×${window.innerHeight}`;
+  });
+
+  await step('助手自定义主窗口实时生效，保留草稿，快捷动作本地运行，恢复默认', async () => {
+    const runtime = window.ReaderIII.skills, panel = window.ReaderIII.packUi;
+    const layout = 'assistant:/ui.json', css = 'assistant:/style.css', current = 'assistant:/live.json';
+    const [old, style] = await Promise.all([vfs.readText(layout), vfs.readText(css)]);
+    const input = await until(() => $('#ra-text:not(:disabled)'), '等待助手对话可用');
+    const name = 'smoke-shortcut', path = 'assistant:/packs/' + name + '.json';
+    const before = mock.llmCalls.length;
+    try {
+      const manifest = { schema: 'reader-ii-skill/1', name, scope: 'chat', defaults: { enabled: false },
+        actions: [{ id: 'mark', label: '已读', steps: [{ id: 'set', type: 'set', path: 'state.seen', value: true }] }] };
+      await runtime.install({ format: 'reader-ii-skill-bundle/1', files: { 'skill.json': JSON.stringify(manifest) } });
+      await vfs.write(path, JSON.stringify({ enabled: true, shown: true }));
+      await until(() => panel.visible(name), '助手启用行为包并显示面板');
+      input.value = '保留草稿';
+      await vfs.write(layout, JSON.stringify({ title: '旧港手记', placeholder: '写下航线', shortcuts: [
+        { label: '加一行', draft: '船已靠岸' }, { label: '已读', skill: name, action: 'mark' }, { label: '说明', tab: 'guide' }
+      ] }));
+      await vfs.write(css, '& #ra-text { font-size: 21px !important; }');
+      const ui = JSON.parse(await vfs.readText(current));
+      assert(ui.open && ui.title === '旧港手记' && ui.placeholder === '写下航线', '标题、提示没有热更新');
+      assert(ui.input.fontSize === '21px' && ui.customStyle, '输入字号未生效');
+      assert(ui.shortcuts.join() === '加一行,已读,说明', '快捷动作未按顺序显示');
+      $('[data-shortcut="0"]').click();
+      assert(input.value === '保留草稿\n船已靠岸', '草稿丢失或未添加');
+      $('[data-shortcut="1"]').click();
+      await until(async () => (await panel.view(name)).state?.seen === true, '快捷按钮触发动作');
+      assert(mock.llmCalls.length === before, '纯本地动作多发了请求');
+      $('[data-shortcut="2"]').click();
+      assert(JSON.parse(await vfs.readText(current)).tab === 'guide', '快捷切换页签未生效');
+      agent.close();
+      agent.open('chat');
+      assert(input.value.includes('保留草稿') && $('#ra-text').placeholder === '写下航线', '重开窗口丢失定制或草稿');
+    } finally {
+      input.value = '';
+      await vfs.write(css, style);
+      await vfs.write(layout, old);
+      if (runtime.get(name)) {
+        await vfs.write(path, '{"enabled":null,"shown":false}');
+        await runtime.remove(name);
+      }
+      agent.open('chat');
+      await until(() => $('#ra-text:not(:disabled)'), '重载后对话可用');
+    }
+    assert($('#reader-iii-agent .ra-name b').textContent === JSON.parse(old).title, '未恢复标题');
   });
 
   await step('上一次运行留下的数据还在（刷新后）', async () => {
@@ -340,6 +441,41 @@ async function main() {
     await until(() => /人口十万/.test(capital()), '世界书恢复', 5000);
     await until(() => document.querySelectorAll('#ra-runs [data-act="undo-run"]').length < rows, '记录刷新', 5000);
     return $('[data-ra-status="settings"]')?.textContent || '';
+  });
+
+  await step('对话创建行为包，自动补齐启用和显示，试跑、实际点击及撤销', async () => {
+    // 两种宿主共用 IndexedDB。正式点击写下的状态独立于安装记录，各自用一个包。
+    const name = withHelper ? 'smoke-reading-helper' : 'smoke-reading-native';
+    const path = 'ws:/skills/' + name + '/skill.json', setting = 'assistant:/packs/' + name + '.json';
+    const manifest = { schema: 'reader-ii-skill/1', name, title: '已读标记', scope: 'chat', defaults: { enabled: false },
+      actions: [{ id: 'mark', label: '标为已读', steps: [{ id: 'mark', type: 'set', path: 'state.seen', value: true }] }] };
+    const before = mock.llmCalls.length, panel = window.ReaderIII.packUi;
+    const done = '行为包已启用，面板已显示。';
+    mock.replies.push(
+      call('write', { path, content: JSON.stringify(manifest) }) + '\n' + call('skill_run', { name, action: 'mark', dryRun: true }),
+      done, // 这一版少了启用和显示
+      call('write', { path: setting, content: '{"enabled":true,"shown":true}' }) + '\n' + call('skill_status', { name }),
+      done
+    );
+    const result = await agent.run('给我做个已读行为包，试跑后启用并显示面板。', { confirm: async () => 'allow', remember: false });
+    try {
+      assert(result.answer === done && !result.unverified && result.steps.every(s => s.ok), JSON.stringify(result.steps).slice(0, 700));
+      assert(mock.llmCalls.length === before + 4 && mock.llmCalls[before + 2].at(-1).content.includes(setting), '缺少针对当前包的纠偏');
+      assert(panel.visible(name), '启用后没有挂载面板入口');
+      assert(!(await panel.view(name)).state?.seen, '试跑提前改变了已读状态');
+      agent.close();
+      const unit = await until(() => document.querySelector('.rp-pack[data-pack="' + name + '"]'), '已读面板');
+      if (unit.querySelector('.rp-panel').hidden) unit.querySelector('.rp-ball').click();
+      const mark = await until(() => unit.querySelector('[data-k="rp-act"][data-id="mark"]:not(:disabled)'), '已读按钮');
+      mark.click();
+      await until(async () => (await panel.view(name)).state?.seen === true, '点击后状态写入');
+      assert(mock.llmCalls.length === before + 4, '本地标记不应调用模型');
+    } finally {
+      mock.replies.length = 0;
+      const undo = await agent.undo(result.runId);
+      agent.open('settings');
+      assert(undo.restored.includes(path) && undo.restored.includes(setting) && !undo.conflicts.length, '行为包未完整撤销');
+    }
   });
 
   await step('记忆页能渲染', async () => {

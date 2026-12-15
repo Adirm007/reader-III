@@ -318,6 +318,7 @@
       var out = {};
       if (options.stream === true) out.stream = true;
       if (typeof options.onStream === 'function') out.onStream = options.onStream;
+      if (typeof options.onUsage === 'function') out.onUsage = options.onUsage;
       if (options.allowEmpty === true) out.allowEmpty = true;
       return out;
     }

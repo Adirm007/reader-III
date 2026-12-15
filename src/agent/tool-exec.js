@@ -39,9 +39,10 @@
       }
       if (deps.unbound() && (scope === 'chat' || scope === 'card')) {
         var missing = '此助手对话未绑定角色卡。请在对应角色卡的助手对话中执行。';
-        return finish('denied', missing, { ok: false, denied: true, summary: missing });
+        return finish('denied', missing, { ok: false, tier: effect, denied: true, summary: missing });
       }
-      var cacheable = effect === 'read' && def.volatile !== true;
+      var changingView = typeof args.path === 'string' && /^(?:assistant:\/?live\.json|result:\/?$)/.test(args.path);
+      var cacheable = effect === 'read' && def.volatile !== true && !changingView;
       function authorize() {
         var decisions = (canon.length ? canon : [request.path]).map(function (path) {
           return permissions.evaluate(Object.assign({}, request, { path: path }));
@@ -72,15 +73,16 @@
         } else auth.reason = '这个操作需要用户确认，但当前界面无法询问。请告诉用户到助手面板里操作，或在设置里调整确认方式。';
         check(state, state.toolCtx.signal);
         var latest = authorize();
-        if (latest.decision === 'deny') return finish('denied', latest.reason, { ok: false, denied: true, summary: '未执行：' + latest.reason });
+        if (latest.decision === 'deny') return finish('denied', latest.reason, { ok: false, tier: effect, denied: true, summary: '未执行：' + latest.reason });
         if (reply === 'always') { permissions.allowSession(request); reply = 'allow'; }
         auth.decision = reply === 'allow' ? 'allow' : 'deny';
         if (auth.decision === 'deny' && !auth.reason) auth.reason = '用户拒绝了该操作，请直接向用户说明当前状态并询问下一步安排。';
       }
-      if (auth.decision === 'deny') return finish('denied', auth.reason, { ok: false, denied: true, summary: '未执行：' + auth.reason });
+      if (auth.decision === 'deny') return finish('denied', auth.reason, { ok: false, tier: effect, denied: true, summary: '未执行：' + auth.reason });
       if (state.preview && effect !== 'read') return finish('preview', '', { ok: true, preview: true });
       if (cacheable && !state.raw && Object.prototype.hasOwnProperty.call(state.seen, signature)) {
-        return finish('ok', state.seen[signature] + '\n（复用本次运行中相同调用的结果。）', { ok: true, reused: true, summary: '重复调用，复用结果' });
+        var prior = state.seen[signature];
+        return finish('ok', prior.length > 160 ? '同本轮前一次相同调用，原文见上。' : prior, { ok: true, reused: true, summary: '重复调用，复用结果' });
       }
       try {
         await registry.emit('tool:before', { name: def.name, args: args, effect: effect, scope: scope });
@@ -93,8 +95,10 @@
         check(state, state.toolCtx.signal);
         /* 写入即使最后报错，也可能已经改动了其中一部分。 */
         if (effect !== 'read') state.seen = Object.create(null);
-        var value;
-        try { value = state.ownWrite && effect !== 'read' ? await state.ownWrite(function () { return def.run(args, state.toolCtx); }) : await def.run(args, state.toolCtx); }
+        /* 部分结果当场可用。独立标记每次读取，让下次复查有机会取到刚恢复的数据。 */
+        var value, partial = false;
+        var context = effect === 'read' ? Object.assign({}, state.toolCtx, { markPartial: function () { partial = true; } }) : state.toolCtx;
+        try { value = state.ownWrite && effect !== 'read' ? await state.ownWrite(function () { return def.run(args, context); }) : await def.run(args, context); }
         finally {
           for (var after = 0; after < snapshot.length; after += 1) {
             check(state);
@@ -103,27 +107,38 @@
         }
         if (effect !== 'read' && state.run && modules.resolveToolField(def.irreversible, args, false)) journal.note(state.run, description + '（无法自动撤销）');
         check(state, state.toolCtx.signal);
-        var body = protocol.serialize(value, deps.settings().resultCap);
+        var overflow = state.resultFiles && function (full, json) {
+          return state.resultFiles.put(state.resultId + '-' + id, def.name, full, json);
+        };
+        var body = protocol.serialize(value, deps.settings().resultCap, overflow);
         if (modules.isObject(value) && value.ok === false) {
           var explanation = [value.error, value.reason, value.note].find(function (item) { return typeof item === 'string' && item.trim(); }) || body;
           var summary = explanation.replace(/\s+/g, ' ').slice(0, 200);
           await registry.emit('tool:after', { name: def.name, args: args, ok: false, error: summary });
           return finish('error', body, { ok: false, tier: effect, summary: summary });
         }
-        if (cacheable && !state.raw) state.seen[signature] = body;
+        if (cacheable && !state.raw && !partial) state.seen[signature] = body;
         /* 写进了 ws:/skills/<名>/：把那个包重载后的校验结果（数据）接在结果后面交回去。 */
-        if (effect !== 'read' && typeof deps.report === 'function') {
-          try { var extra = await deps.report(canon.length ? canon : [request.path]); if (extra) body += '\n' + extra; } catch (error) { /* 校验报告拿不到不影响写入结果 */ }
+        var validation;
+        if (effect !== 'read' && typeof deps.report === 'function' && canon.some(function (path) { return /^ws:\/skills\//.test(path); })) {
+          var extra = await deps.report(canon);
+          if (extra && extra.text) body += '\n' + extra.text;
+          validation = extra && extra.rows && extra.rows.length ? extra.rows : undefined;
+          if (validation && validation.some(function (row) { return !row.ok; })) {
+            var reason = '文件已保存，行为包校验失败。' + JSON.stringify(validation).slice(0, 160);
+            await registry.emit('tool:after', { name: def.name, args: args, ok: false, error: reason });
+            return finish('error', protocol.serialize(body, deps.settings().resultCap), { ok: false, tier: effect, saved: true, validation: validation, summary: reason });
+          }
         }
         await registry.emit('tool:after', { name: def.name, args: args, ok: true });
-        var done = finish('ok', body, { ok: true, tier: effect, summary: body.replace(/\s+/g, ' ').slice(0, 200) });
+        var done = finish('ok', body, { ok: true, tier: effect, partial: partial || undefined, validation: validation, summary: body.replace(/\s+/g, ' ').slice(0, 200) });
         if (state.raw) done.value = value;
         return done;
       } catch (error) {
         if (error && error.name === 'AbortError') throw error;
         var message = String(error && error.message || error).slice(0, 600);
         await registry.emit('tool:after', { name: def.name, args: args, ok: false, error: message });
-        return finish('error', message, { ok: false, summary: message });
+        return finish('error', message, { ok: false, tier: effect, code: error && error.code, summary: message });
       }
     }
 

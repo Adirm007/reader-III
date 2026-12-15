@@ -181,6 +181,9 @@ async function runPage(cdp, url, shots, browserContextId) {
     };
     cdp.listeners.add(filtered);
     try {
+      if (new URL(url).searchParams.has('unbound')) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }, sessionId);
+      }
       await cdp.send('Page.navigate', { url }, sessionId);
       const started = Date.now();
       let title = '';

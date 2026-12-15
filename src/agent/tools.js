@@ -51,7 +51,7 @@
 
     function registerSkill(def) {
       if (!def || !/^[a-z0-9][a-z0-9-]{1,47}$/.test(def.name)) throw new Error('知识名只能用小写字母、数字、连字符');
-      skills.set(def.name, { name: def.name, summary: String(def.summary || '').slice(0, 200), body: def.body, load: def.load, files: def.files || null, source: def.source || 'plugin' });
+      skills.set(def.name, { name: def.name, summary: String(def.summary || '').slice(0, 200), brief: def.brief, body: def.body, load: def.load, files: def.files || null, source: def.source || 'plugin' });
       return def.name;
     }
 
@@ -191,14 +191,57 @@
     });
   }
 
+  /* 按实时 Markdown 标题定位，覆盖版知识和用户新建的文档共用。忽略代码块中的示例标题。 */
+  function skillExcerpt(skill, section, cap) {
+    /* 行号与 kb:/ 的原文对齐，保留开头的空行。 */
+    var body = String(skill.body || '').trimEnd(), path = 'kb:/' + skill.name + '/SKILL.md';
+    var refs = skill.files ? '\n（参考文件在 kb:/' + skill.name + '/）' : '';
+    var query = String(section || '').trim().toLowerCase();
+    if (!query && body.length + refs.length <= cap) return body.trimStart() + refs;
+    var lines = body.split('\n'), headings = [], fence = '';
+    lines.forEach(function (line, i) {
+      var marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fence) {
+        if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = '';
+        return;
+      }
+      if (marker) { fence = marker[1]; return; }
+      var m = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+      if (m) headings.push({ start: i, depth: m[1].length, title: m[2] });
+    });
+    var guidance = '用 skill 的 section 传标题关键词，或 read ' + path + ' 指定 offset、limit。';
+    var index = headings.map(function (h) { return (h.start + 1) + ' ' + h.title; }).join('\n');
+    if (query && query !== '目录' && query !== 'index') {
+      var hits = headings.filter(function (h) { return h.title.toLowerCase().includes(query); });
+      var exact = hits.filter(function (h) { return h.title.toLowerCase() === query || h.title.split(/[.、\s]/)[0] === query; });
+      if (exact.length) hits = exact;
+      if (hits.length !== 1) throw new Error((hits.length ? '匹配多节，请细化标题。' : '未匹配标题。') + guidance + '\n' + index);
+      var hit = hits[0];
+      var end = headings.find(function (h) { return h.start > hit.start && h.depth <= hit.depth; });
+      var part = lines.slice(hit.start, end ? end.start : lines.length).join('\n').trim();
+      return part.length <= cap ? part : path + ' offset=' + (hit.start + 1) + '，可分段 read。\n' + part;
+    }
+    if (!headings.length || (!query && headings.length === 1)) return path + ' 可分段 read。\n' + body.trimStart();
+    var intro = lines.slice(0, headings[0].start).join('\n').trim();
+    return '目录（行号 标题）' + guidance + refs + '\n' + index + (intro && !query ? '\n' + intro.slice(0, 400) : '');
+  }
+
   function installCoreTools(registry, deps) {
     var vfs = deps.vfs, env = deps.env;
     var writeScope = function (args) { try { return vfs.scope(args.path, 'write'); } catch (error) { return 'tavern'; } };
     var readScope = function (args) { try { return args.path ? vfs.scope(args.path, 'read') : 'workspace'; } catch (error) { return 'tavern'; } };
-    var tool = function (def) { registry.registerTool(Object.assign({ toolset: 'core', source: 'builtin' }, def)); };
+    function tool(def) {
+      if (def.brief) {
+        /* 只换展示文案。类型、必填项和 JSON 结构来自同一份定义，声明可供用量估算复用。 */
+        def.declaration = { name: def.name, effect: def.effect, summary: def.brief.summary,
+          params: def.params.map(function (p) { return Object.assign({}, p, { desc: def.brief[p.name] || '' }); }) };
+      }
+      registry.registerTool(Object.assign({ toolset: 'core', source: 'builtin' }, def));
+    }
 
     tool({
       name: 'ls', effect: 'read', scope: readScope, parallel: true,
+      brief: { summary: '列目录，如 wb:/书名。省略路径列挂载点。', offset: '从0起', limit: '默认100' },
       summary: '列出一个路径下有什么。不带 path 时列出所有挂载点。',
       params: [{ name: 'path', type: 'string', desc: '如 wb:/ 或 wb:/某本书' }, { name: 'offset', type: 'number', desc: '从第几项开始，默认 0' }, { name: 'limit', type: 'number', desc: '最多列几项，默认 100' }],
       run: async function (args) {
@@ -209,6 +252,7 @@
 
     tool({
       name: 'read', effect: 'read', scope: readScope, parallel: true,
+      brief: { summary: '分段读文件，行号与制表符为附注。JSON 可用 #/键 取值。', offset: '起始行，默认1', limit: '默认200行', column: '首行起始列，从0起' },
       summary: '读一个文件，返回带行号的内容（行号后是制表符，不属于原文）。长文件分段读；不知道在哪就先 grep。',
       params: [{ name: 'path', type: 'string', required: true }, { name: 'offset', type: 'number', desc: '起始行，默认 1' }, { name: 'limit', type: 'number', desc: '行数，默认 200' }, { name: 'column', type: 'number', desc: '起始行很长时，从该行第几个字符读起' }],
       run: async function (args, ctx) {
@@ -219,39 +263,42 @@
 
     tool({
       name: 'grep', effect: 'read', scope: readScope, parallel: true,
+      brief: { summary: '按正则搜文件或目录，返回路径、行号与原文片段。', flags: '默认i', context: '上下文0–5行', limit: '默认40处' },
       summary: '在一个文件或整个目录里按正则检索，返回「路径:行号: 内容」。排查大脚本、找某个设定出自哪里，先用它定位再 read。',
       params: [{ name: 'pattern', type: 'string', required: true, desc: '正则表达式' }, { name: 'path', type: 'string', required: true, desc: '文件或目录，如 script:/ 、wb:/某本书 、chat:/' },
         { name: 'flags', type: 'string', desc: '默认 i（忽略大小写）' }, { name: 'context', type: 'number', desc: '每处命中带几行上下文，0–5' }, { name: 'limit', type: 'number', desc: '最多返回几处，默认 40' }],
       run: async function (args, ctx) {
         var out = await vfs.grep(args.path, args.pattern, { flags: args.flags, context: args.context, limit: args.limit, signal: ctx && ctx.signal });
+        if ((out.aborted || out.incomplete) && ctx && ctx.markPartial) ctx.markPartial();
         if (out.aborted) {
           var partial = out.total ? out.hits.join('\n') + '\n' : '';
           return partial + '— 检索被中断，结果不完整（仅扫描 ' + out.scanned + '/' + (out.totalFiles || out.scanned) + ' 个文件，已发现 ' + out.total + ' 处命中）。';
         }
-        if (!out.total) return '没有命中（检索了 ' + out.scanned + ' 个文件）。';
-        return out.hits.join('\n') + '\n— 共 ' + out.total + ' 处命中，分布在 ' + out.files + ' 个文件' + (out.total > out.hits.length ? '；只列出前 ' + out.hits.length + ' 处，可缩小 path 或换更具体的 pattern' : '');
+        var note = out.incomplete ? '检索不完整。' + out.incomplete + '\n' : '';
+        if (!out.total) return note + (out.hits.length ? out.hits.join('\n') + '\n' : '') + '没有命中（检索了 ' + out.scanned + ' 个文件）。';
+        return note + out.hits.join('\n') + '\n— 共 ' + out.total + ' 处命中，分布在 ' + out.files + ' 个文件' + (out.total > out.hits.length ? '；只列出前 ' + out.hits.length + ' 处，可缩小 path 或换更具体的 pattern' : '');
       }
     });
 
     tool({
       name: 'edit', effect: 'write', scope: writeScope, paths: function (args) { return [args.path]; },
-      summary: '精确替换文件中的一段文本。old 须与原文完全一致（不含行号）且唯一匹配；适合局部修改。',
-      params: [{ name: 'path', type: 'string', required: true }, { name: 'old', type: 'string', required: true, desc: '要被替换的原文' }, { name: 'new', type: 'string', desc: '替换成的内容；留空即删除这段' }, { name: 'all', type: 'boolean', desc: 'true 时替换所有出现处' }],
+      summary: '精确替换，old 须唯一匹配原文（去行号）。',
+      params: [{ name: 'path', type: 'string', required: true }, { name: 'old', type: 'string', required: true }, { name: 'new', type: 'string', desc: '留空删除' }, { name: 'all', type: 'boolean', desc: '替换全部' }],
       describe: function (args) { return '修改 ' + args.path; },
       run: async function (args, ctx) {
         var out = await vfs.edit(args.path, args.old, args.new === undefined ? '' : args.new, args.all === true, ctx && ctx.run);
-        return '已修改 ' + out.path + '（替换 ' + out.replaced + ' 处）';
+        return '已修改 ' + out.path + '（替换 ' + out.replaced + ' 处）' + (out.verified ? '，回读一致' : '');
       }
     });
 
     tool({
       name: 'write', effect: 'write', scope: writeScope, paths: function (args) { return [args.path]; },
       summary: '新建文件或整篇写入文件（对已有文件做局部改动优先用 edit）。',
-      params: [{ name: 'path', type: 'string', required: true }, { name: 'content', type: 'string', required: true }],
+      params: [{ name: 'path', type: 'string', required: true }, { name: 'content', type: 'string', required: true, allowEmpty: true }],
       describe: function (args) { return '写入 ' + args.path; },
       run: async function (args, ctx) {
         var out = await vfs.write(args.path, args.content, ctx && ctx.run);
-        return (out.created ? '已新建 ' : '已覆盖 ') + out.path + '（' + out.chars + ' 字）';
+        return (out.created ? '已新建 ' : '已覆盖 ') + out.path + '（' + out.chars + ' 字）' + (out.verified ? '，回读一致' : '');
       }
     });
 
@@ -260,7 +307,7 @@
       summary: '删除一个文件（世界书条目、正则、工作区文件），或用 #/指针 删除 JSON 里的一个键。',
       params: [{ name: 'path', type: 'string', required: true }],
       describe: function (args) { return '删除 ' + args.path; },
-      run: async function (args, ctx) { return '已删除 ' + (await vfs.remove(args.path, ctx && ctx.run)).path; }
+      run: async function (args, ctx) { return '已删除 ' + (await vfs.remove(args.path, ctx && ctx.run)).path + '，回读一致'; }
     });
 
     tool({
@@ -268,8 +315,8 @@
       effect: function (args) { return args.target === 'page' ? 'danger' : 'read'; },
       scope: function (args) { return args.target === 'page' ? 'tavern' : 'workspace'; },
       irreversible: function (args) { return args.target === 'page'; },
-      summary: '运行一段 JavaScript 并取回 return 的值与 console 输出。target=sandbox（默认）在隔离沙箱里跑，碰不到酒馆、不能联网、没有 DOM，用来计算、处理数据、验证代码片段；target=page 在酒馆页面里跑，能访问 SillyTavern、TavernHelper 等一切对象，用来检查正在运行的东西。',
-      params: [{ name: 'code', type: 'string', required: true, desc: '函数体，可用 await，用 return 给出结果' }, { name: 'target', type: 'string', desc: 'sandbox 或 page' }],
+      summary: '执行 JavaScript 函数体，可用 await、return。',
+      params: [{ name: 'code', type: 'string', required: true }, { name: 'target', type: 'string', desc: 'sandbox 纯计算（默认），page 访问酒馆页面与插件' }],
       describe: function (args) { return args.target === 'page' ? '在酒馆页面里运行脚本' : '在沙箱里运行脚本'; },
       run: async function (args) {
         if (args.target === 'page') {
@@ -285,9 +332,9 @@
 
     tool({
       name: 'todo', effect: 'read', scope: 'workspace', volatile: true,
-      summary: '多步骤的任务先列计划，做完一步更新一次。每次都给出完整清单。',
+      summary: '更新完整任务清单，可与执行同批。',
       params: [{
-        name: 'items', type: 'json', required: true, desc: '数组，每项 { "text": 步骤, "status": "pending" | "doing" | "done" }',
+        name: 'items', type: 'json', required: true, desc: '数组 [{text,status}]，pending/doing/done',
         schema: { type: 'array', items: { type: 'object', properties: { text: { type: 'string' }, status: { type: 'string', enum: ['pending', 'doing', 'done'] } }, required: ['text'] } }
       }],
       run: function (args, ctx) {
@@ -302,18 +349,18 @@
 
     tool({
       name: 'skill', effect: 'read', scope: 'workspace', parallel: true,
-      summary: '读取一份知识（见【知识】目录）。碰到相关任务先读，再动手。',
-      params: [{ name: 'name', type: 'string', required: true }],
-      run: async function (args) {
+      summary: '读知识。长文先给目录。',
+      params: [{ name: 'name', type: 'string', required: true }, { name: 'section', type: 'string', desc: '章节号、标题关键词或目录' }],
+      run: async function (args, ctx) {
         var skill = await registry.loadSkill(args.name);
         if (!skill) throw new Error('没有名为 ' + args.name + ' 的知识。可用：' + registry.skills().map(function (item) { return item.name; }).join('、'));
-        return String(skill.body || '').trim() + (skill.files ? '\n\n（参考文件在 kb:/' + skill.name + '/ 下，按需 grep / read）' : '');
+        return skillExcerpt(skill, args.section, ctx && ctx.resultCap || 9000);
       }
     });
 
     tool({
       name: 'toolbox', effect: 'read', scope: 'workspace', volatile: true,
-      summary: '打开或关闭一个工具箱（见【工具箱】目录）。打开后会得到里面每个工具的说明，之后就能直接调用。',
+      summary: '开关工具箱，下一轮自动提供工具说明。',
       params: [{ name: 'name', type: 'string', required: true }, { name: 'action', type: 'string', desc: 'open（默认）或 close' }],
       run: function (args, ctx) {
         var name = String(args.name).trim();
@@ -323,7 +370,7 @@
         if (!list.length) throw new Error('没有名为 ' + name + ' 的工具箱。可用：' + registry.toolsets().map(function (set) { return set.name; }).join('、'));
         if (args.action === 'close') { if (ctx && ctx.closeToolset) ctx.closeToolset(name); return '已关闭工具箱 ' + name; }
         if (ctx && ctx.openToolset) ctx.openToolset(name);
-        return '已打开工具箱 ' + name + '：\n' + manual(list);
+        return '已打开工具箱 ' + name + '：' + list.map(function (def) { return def.name; }).join('、');
       }
     });
   }
@@ -334,7 +381,7 @@
    */
   function adoptLegacyTools(registry, legacy) {
     var SETS = {
-      memory: { summary: '你的记忆（夜之洋）：检索、记下、修改、遗忘、整理', auto: true, names: ['memory_search', 'memory_list', 'memory_save', 'memory_update', 'memory_forget', 'memory_consolidate'] },
+      memory: { summary: '夜之洋记忆：检索、记下、修改、遗忘、整理', names: ['memory_search', 'memory_list', 'memory_save', 'memory_update', 'memory_forget', 'memory_consolidate'] },
       tavern: { summary: '酒馆通用操作：执行斜杠命令、列出与调用酒馆助手的函数', names: ['tavern_api_list', 'tavern_api_call', 'slash_run'] }
     };
     var EFFECT = { read: 'read', memory: 'note', write: 'write', danger: 'danger' };
