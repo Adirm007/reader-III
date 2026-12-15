@@ -286,7 +286,7 @@
       params: [{ name: 'path', type: 'string', required: true }, { name: 'old', type: 'string', required: true }, { name: 'new', type: 'string', desc: '留空删除' }, { name: 'all', type: 'boolean', desc: '替换全部' }],
       describe: function (args) { return '修改 ' + args.path; },
       run: async function (args, ctx) {
-        var out = await vfs.edit(args.path, args.old, args.new === undefined ? '' : args.new, args.all === true, ctx && ctx.run);
+        var out = await vfs.edit(args.path, args.old, args.new === undefined ? '' : args.new, args.all === true, ctx && ctx.run, ctx && ctx.expectedSource, ctx && ctx.checkWrite);
         return '已修改 ' + out.path + '（替换 ' + out.replaced + ' 处）' + (out.verified ? '，回读一致' : '');
       }
     });
@@ -297,7 +297,7 @@
       params: [{ name: 'path', type: 'string', required: true }, { name: 'content', type: 'string', required: true, allowEmpty: true }],
       describe: function (args) { return '写入 ' + args.path; },
       run: async function (args, ctx) {
-        var out = await vfs.write(args.path, args.content, ctx && ctx.run);
+        var out = await vfs.write(args.path, args.content, ctx && ctx.run, ctx && ctx.checkWrite, ctx && ctx.expectedSource);
         return (out.created ? '已新建 ' : '已覆盖 ') + out.path + '（' + out.chars + ' 字）' + (out.verified ? '，回读一致' : '');
       }
     });
@@ -307,7 +307,7 @@
       summary: '删除一个文件（世界书条目、正则、工作区文件），或用 #/指针 删除 JSON 里的一个键。',
       params: [{ name: 'path', type: 'string', required: true }],
       describe: function (args) { return '删除 ' + args.path; },
-      run: async function (args, ctx) { return '已删除 ' + (await vfs.remove(args.path, ctx && ctx.run)).path + '，回读一致'; }
+      run: async function (args, ctx) { return '已删除 ' + (await vfs.remove(args.path, ctx && ctx.run, ctx && ctx.checkWrite, ctx && ctx.expectedSource)).path + '，回读一致'; }
     });
 
     tool({

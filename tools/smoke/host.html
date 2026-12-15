@@ -93,7 +93,7 @@
     chat: state.chat, characterId: 0, name1: '我', name2: '艾琳', chatId: 'smoke-chat',
     characters: [{ name: '艾琳', avatar: 'ailin.png', description: '老板娘', data: { description: '老板娘', alternate_greetings: ['你好'], extensions: { world: '设定集' } } }],
     chatMetadata: { variables: state.vars.chat }, extensionSettings: { variables: { global: state.vars.global } },
-    eventSource, eventTypes: { APP_READY: 'app_ready', GENERATION_ENDED: 'generation_ended', MESSAGE_RECEIVED: 'message_received', CHAT_CHANGED: 'chat_id_changed', GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS', CHARACTER_EDITED: 'character_edited' },
+    eventSource, eventTypes: { APP_READY: 'app_ready', GENERATION_ENDED: 'generation_ended', MESSAGE_RECEIVED: 'message_received', MESSAGE_SWIPED: 'message_swiped', MESSAGE_EDITED: 'message_edited', CHAT_CHANGED: 'chat_id_changed', GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS', CHARACTER_EDITED: 'character_edited' },
     getCurrentChatId: () => 'smoke-chat',
     saveMetadata: async () => {}, saveSettingsDebounced: () => {}, saveChat: async () => {},
     updateMessageBlock: () => renderChat(),

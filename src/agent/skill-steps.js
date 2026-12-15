@@ -94,9 +94,9 @@
       return execute(def,Object.assign({path:parsed.canonical},args),ctx,ops,true);
     }
     function read(path,ctx,ops) { return vfsOp('read',path,'read',ctx,ops,{},function(a){return vfs.readText(a.path);}); }
-    function write(path,text,ctx,ops,guard) {
+    function write(path,text,ctx,ops,guard,expected) {
       return vfsOp('write',path,'write',ctx,ops,{content:str(text)},function(a,tc){
-        return vfs.write(a.path,a.content,tc.run,function(){check(ops);if(guard)guard();});
+        return vfs.write(a.path,a.content,tc.run,function(){check(ops);if(guard)guard();},expected);
       });
     }
     function remove(path,ctx,ops) { return vfsOp('remove',path,'danger',ctx,ops,{},function(a,tc){return vfs.remove(a.path,tc.run,function(){check(ops);});}); }
@@ -206,6 +206,7 @@
       if(!Array.isArray(list))list=[list]; var v=ops.view || view();
       return list.map(function(f){return modules.skillTurns.anchorOf(v,Number(obj(f)?f.floor:f));}).filter(function(a){return a && a.floor>=0;});
     }
+    var saveReply=modules.createReplySegments(kit,write);
     async function saveMark(kind,refs,extra,ctx,ops) {
       if(!refs.length || ops.dryRun)return;
       var record=Object.assign({},refs[refs.length-1],{kind:kind,anchors:refs},extra);
@@ -218,6 +219,7 @@
     async function fileStep(s,ctx,ops) {
       var path=s.path + (s.pointer?'#'+s.pointer:''), val=s.text!==undefined?s.text:s.value!==undefined?s.value:s.content;
       var mode=s.mode || 'replace', old=mode==='replace'?null:await read(path,ctx,ops), value;
+      if(mode==='segment' && s.by==='reply')return saveReply(path,old,s,str(val),ctx,ops);
       if(mode==='append')value=(old || '')+str(val);
       else if(mode==='jsonl')value=(old?old.replace(/\n?$/,'\n'):'')+JSON.stringify(val)+'\n';
       else if(mode==='json_merge')value=JSON.stringify(merge(old?JSON.parse(old):{},val));

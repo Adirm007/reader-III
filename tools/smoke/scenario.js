@@ -127,6 +127,13 @@ async function main() {
         assert(records.length === 2 && records[0].textContent === old && records[1].textContent.includes('墨湾书桌'), '第二轮步骤覆盖了上一轮的结果');
         assert($('#ra-log > .ra-step[data-state="bad"]') && !$('#ra-log .ra-step[data-state="run"]'), '失败步骤折叠或执行状态未结束');
       });
+      await step('窗口任务只写完标题时中止，记录恢复所需的原话和回执', async () => {
+        mock.replies.push(call('read', { path: layout }), call('write', { path: layout + '#/title', content: '中途靠岸' }));
+        const task = '窗口改叫中途靠岸，保留原按钮，在最后加个记泊位，点一下只往草稿填‘今日泊位’。';
+        const stopped = await agent.run(task, { onEvent(event) { if (event.type === 'outcome') agent.stop(); } });
+        assert(stopped.aborted && stopped.task?.receipt?.hash && stopped.usage.mainRequests === 2, '没有停在已落盘的标题处');
+        sessionStorage.setItem(marker + '-interrupted', stopped.runId);
+      });
       if (!results.some(item => !item.ok)) {
         sessionStorage.setItem(marker, '1');
         location.reload();
@@ -137,6 +144,14 @@ async function main() {
         await until(() => $('#ra-log')?.textContent.includes(answer), '无卡回复重载');
         assert(agent.getHistory().some(turn => turn.role === 'user' && turn.text === '测试无卡会话'), '未恢复用户消息');
         assert($('#ra-foot-text').textContent.includes('上轮主请求') && agent.getHistory().at(-1)?.usage?.mainRequests >= 2, '刷新后未恢复上轮用量');
+      });
+      await step('跨刷新续接后只补缺失按钮，任务仍可整轮撤销', async () => {
+        const resumed = await agent.run('继续');
+        assert(resumed.task?.resumed && resumed.runId === sessionStorage.getItem(marker + '-interrupted'), '未找到中止任务的断点');
+        assert(resumed.steps.length === 1 && !resumed.usage.mainRequests && resumed.outcome?.visible, '未从当前状态恢复 ' + JSON.stringify(resumed.outcome || resumed.error));
+        const current = JSON.parse(await vfs.readText(live));
+        assert(current.title === '中途靠岸' && current.shortcuts.filter(x => x === '记泊位').length === 1, '续接后标题或按钮不符');
+        assert((await agent.undo(resumed.runId)).restored.includes(layout), '跨刷新续接不可撤销');
       });
       await step('刷新后定制与快捷动作仍在，撤销后旧布局即时恢复', async () => {
         await until(() => $('#ra-text:not(:disabled)'), '等待助手恢复');
@@ -188,6 +203,98 @@ async function main() {
     assert($('#ra-tool-mode[data-mode="native"], #ra-tool-mode[data-mode="text"], #ra-tool-mode[data-mode="none"]'), '底栏没有显示工具调用方式');
     assert(document.documentElement.scrollWidth <= window.innerWidth + 1, '页面出现了横向滚动');
     return `${Math.round(rect.width)}×${Math.round(rect.height)} @ ${window.innerWidth}×${window.innerHeight}`;
+  });
+
+  await step('窗口任务漏按钮时自动补齐，真实点击保留草稿，不发送，重复委托和撤销有效', async () => {
+    const input = await until(() => $('#ra-text:not(:disabled)'), '等待助手入口');
+    const task = '窗口改叫旧港手记，保留原按钮，在最后加个记航线，点一下只往草稿填‘今天的航线是’。';
+    const path = 'assistant:/ui.json', old = await vfs.readText(path), calls = mock.llmCalls.length;
+    const draft = input.value;
+    try {
+      input.value = '原草稿';
+      mock.replies.push(call('write', { path: path + '#/title', content: '旧港手记' }), '已经改好了。');
+      const result = await agent.run(task, { remember: false });
+      assert(result.outcome?.saved && result.outcome?.visible && !result.outcome.issues.length, '未核实实际窗口 ' + JSON.stringify(result.outcome || result.error));
+      const button = await until(() => Array.from(document.querySelectorAll('[data-shortcut]:not(:disabled)')).find(b => b.textContent === '记航线'), '可用的草稿按钮');
+      assert(button.getBoundingClientRect().width && button.getBoundingClientRect().height, '按钮没有实际尺寸');
+      button.click();
+      assert(input.value === '原草稿\n今天的航线是', '草稿应当只追加一次');
+      const again = await agent.run(task, { remember: false });
+      assert(again.changes === 0 && mock.llmCalls.length === calls + 2, '重复写入、发送或多发请求');
+      assert((await agent.undo(result.runId)).restored.length === 1 && await vfs.readText(path) === old, '未恢复旧布局');
+      assert(input.value === '原草稿\n今天的航线是', '撤销动了用户草稿');
+
+      const entry = { label: '记航线', draft: '今天的航线是' };
+      const duplicates = [entry, ...JSON.parse(old).shortcuts, entry];
+      await vfs.write(path + '#/shortcuts', JSON.stringify(duplicates));
+      const merged = await agent.run(task + '已经有记航线时只保留一个。', { remember: false });
+      const buttons = await until(() => {
+        const all = Array.from(document.querySelectorAll('[data-shortcut]'));
+        return all.length === duplicates.length - 1 && all.every(b => !b.disabled) && all;
+      }, '副本合并后的按钮全部可点击');
+      assert(merged.outcome?.visible && buttons.at(-1)?.textContent === entry.label &&
+        buttons.filter(b => b.textContent === entry.label).length === 1, '没有按要求合并完全相同的副本');
+      assert(mock.llmCalls.length === calls + 2 && input.value === '原草稿\n今天的航线是', '合并副本动了草稿或额外请求模型');
+      buttons.at(-1).click();
+      assert(input.value === '原草稿\n今天的航线是\n今天的航线是' && mock.llmCalls.length === calls + 2, '合并后点击应只追加一次');
+      const undo = await agent.undo(merged.runId);
+      assert(undo.conflicts.length === 0 && JSON.stringify(JSON.parse(await vfs.readText(path)).shortcuts) ===
+        JSON.stringify(duplicates), '合并后撤销未还原旧按钮及顺序');
+    } finally {
+      input.value = draft;
+      if (await vfs.readText(path) !== old) await vfs.write(path, old);
+    }
+  });
+
+  await step('本地记录按钮可点击，转为逐条记录后重复收楼不加账，重掷替换，暂停保留历史', async () => {
+    const runtime = window.ReaderIII.skills, ctx = window.SillyTavern.getContext();
+    const input = await until(() => $('#ra-text:not(:disabled)'), '等待助手对话可用');
+    const draft = input.value, base = mock.chat.length, calls = mock.llmCalls.length;
+    const layout = 'assistant:/ui.json', old = await vfs.readText(layout);
+    const run = task => agent.run(task, { remember: false, confirm: async () => 'allow' });
+    const push = mes => mock.chat.push({ is_user: true, mes: '下一站？' }, { name: '艾琳', is_user: false, mes }) - 1;
+    const receive = floor => ctx.eventSource.emit(ctx.eventTypes.MESSAGE_RECEIVED, floor, 'normal');
+    let key;
+    const rows = async () => ((await runtime.data(key))['log.jsonl'] || '').split(/\r?\n/).filter(Boolean).map(JSON.parse);
+    try {
+      input.value = '未发出的航行草稿';
+      const made = await run('加一个「记航线」按钮，点一下把上一条回复记到「航线」。');
+      key = made.outcome?.target;
+      assert(key && runtime.get(key) && !runtime.status(key).enabled, '创建按钮未成功或擅自启用 ' + made.answer);
+      const button = await until(() => Array.from(document.querySelectorAll('[data-shortcut]:not(:disabled)')).find(b => b.textContent === '记航线'), '可用的本地记录按钮');
+      assert(button.getBoundingClientRect().width && button.getBoundingClientRect().height, '记录按钮不可见');
+      push('从旧港出发。');
+      button.click();
+      await until(async () => (await rows())[0]?.text === '从旧港出发。', '点击写入最新回复');
+      const started = await run('以后每条回复记一次航线。');
+      assert(started.outcome?.target === key && runtime.status(key).levels.chat === true, '未在当前聊天复用已试跑的包 ' + started.answer);
+      const floor = push('去北岸。');
+      await receive(floor);
+      await receive(floor);
+      const saved = await rows();
+      assert(saved.length === 2 && saved[1].text === '去北岸。', '收楼丢失或重复入账');
+      mock.chat[floor].mes = '改去南岸。';
+      await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, floor);
+      const changed = await rows();
+      assert(changed.length === 2 && changed[1].id === saved[1].id && changed[1].text === '改去南岸。', '重掷未更新原记录');
+      mock.chat[floor].mes = '改去南岸码头。';
+      await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_EDITED, floor);
+      const edited = await rows();
+      assert(edited.length === 2 && edited[1].id === saved[1].id && edited[1].text === '改去南岸码头。', '编辑未更新原记录');
+      await run('暂停航线记录。');
+      await receive(push('停靠西港。'));
+      assert(!runtime.status(key).enabled && JSON.stringify(await rows()) === JSON.stringify(edited), '暂停未保留原记录');
+      assert(input.value === '未发出的航行草稿' && mock.llmCalls.length === calls, '操作动了草稿或多发请求');
+    } finally {
+      mock.chat.splice(base);
+      input.value = draft;
+      if (await vfs.readText(layout) !== old) await vfs.write(layout, old);
+      if (key && runtime.get(key)) {
+        await runtime.enable(key, 'chat', null);
+        await runtime.clearData(key);
+        await runtime.remove(key);
+      }
+    }
   });
 
   await step('助手自定义主窗口实时生效，保留草稿，快捷动作本地运行，恢复默认', async () => {
@@ -244,6 +351,7 @@ async function main() {
   });
 
   await step('对话：读 → 改 → 确认卡点「允许」→ 回答', async () => {
+    const first = mock.llmCalls.length;
     const greeting = $('#ra-log [data-turn-id="greeting"]');
     if (greeting) {
       greeting.querySelector('[data-act="turn-edit"]').click();
@@ -258,8 +366,8 @@ async function main() {
     ], 'allow');
     assert(/人口三十万/.test(capital()), '世界书没有被修改：' + capital());
     assert(/已经把王都的人口改成三十万了/.test($('#ra-log').textContent), '面板里没有出现最终回答');
-    assert(/【核心工具】/.test(mock.llmCalls[0][0].content), '系统提示词里没有核心工具');
-    if (greeting) assert(mock.llmCalls[0].some(turn => turn.role === 'assistant' && turn.content === '这里是修订后的欢迎语。'), '第一轮没有收到已编辑的欢迎语');
+    assert(/【核心工具】/.test(mock.llmCalls[first][0].content), '系统提示词里没有核心工具');
+    if (greeting) assert(mock.llmCalls[first].some(turn => turn.role === 'assistant' && turn.content === '这里是修订后的欢迎语。'), '第一轮没有收到已编辑的欢迎语');
   });
 
   await step('双方气泡支持编辑、保存、取消，重开后保留原角色与工具记录', async () => {
@@ -292,6 +400,23 @@ async function main() {
     assert(mock.llmCalls[before].some(turn => turn.role === 'user' && turn.content === '请核对王都人口。'), '下一轮缺少修订后的用户消息');
     assert(mock.llmCalls[before].some(turn => turn.role === 'assistant' && turn.content.includes('核对完毕，人口三十万。')), '下一轮缺少修订后的助手消息');
     assert(/人口三十万/.test(capital()), '被拒绝的修改还是写进去了');
+  });
+
+  await step('没有写入回执时只纠正一次，对话和历史保留真实缺项', async () => {
+    const task = '窗口改叫新潮码头，保留原按钮，在最后加个补记里程，点一下只往草稿填「本次里程」。';
+    const claim = '已经全部完成了。还需要别的吗？';
+    const before = await vfs.readText('assistant:/ui.json');
+    const calls = mock.llmCalls.length, queued = mock.replies.length;
+    try {
+      await ask(task, [claim, claim]);
+      const reply = agent.getHistory().at(-1);
+      assert(reply.role === 'assistant' && /尚未核实.*缺少.*补记里程/.test(reply.text), '没有据实报告按钮缺失 ' + reply.text);
+      assert($('#ra-log').textContent.includes('修改尚未核实') && !$('#ra-log').textContent.includes(claim), '对话渲染了错误交付');
+      assert(mock.llmCalls.length === calls + 2 && !JSON.stringify(mock.llmCalls.at(-1)).includes(claim), '错误交付被重放或纠偏次数异常');
+      assert(await vfs.readText('assistant:/ui.json') === before, '只核验时不应改变布局');
+    } finally {
+      mock.replies.splice(queued);
+    }
   });
 
   await step('编辑框「发送」：停止后改好要求重发，被停的一轮删掉，模型收到改后的原话', async () => {

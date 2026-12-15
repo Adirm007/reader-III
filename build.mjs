@@ -36,11 +36,11 @@ export const AGENT_MODULES = [
   'src/reader-memory.js',
   'src/agent/kernel.js', 'src/agent/jobs.js', 'src/agent/store.js', 'src/agent/protocol.js', 'src/agent/permissions.js', 'src/agent/vfs.js', 'src/agent/providers.js', 'src/agent/tools.js',
   'src/agent/net.js', 'src/agent/web.js', 'src/agent/device.js', 'src/agent/mcp.js', 'src/agent/connectors.js', DEFAULTS_MODULE, 'src/agent/skills.js',
-  'src/agent/legacy-tools.js', 'src/agent/persona.js', 'src/agent/tool-exec.js', 'src/agent/assistant-space.js', 'src/agent/agent.js', 'src/agent/updates.js',
+  'src/agent/legacy-tools.js', 'src/agent/persona.js', 'src/agent/tool-exec.js', 'src/agent/assistant-space.js', 'src/agent/outcome-task.js', 'src/agent/outcome-packs.js', 'src/agent/outcome-replies.js', 'src/agent/outcomes.js', 'src/agent/agent.js', 'src/agent/updates.js',
   /* 分卷导演（助手的子能力，在任何聊天里都能单独开启）：纯逻辑 → 世界书建档 → 运行器。 */
   'src/agent/turns.js', 'src/agent/director-core.js', 'src/agent/director-wb.js', 'src/agent/agent-loop.js', 'src/agent/director.js', 'src/agent/director-skill.js',
   'src/agent/skill-copy.js', 'src/agent/skill-expr.js', 'src/agent/skill-schema.js',
-  'src/agent/skill-packages.js', 'src/agent/skill-events.js', 'src/agent/skill-scheduler.js', 'src/agent/skill-steps.js', 'src/agent/skill-runtime.js', 'src/agent/skill-entries.js',
+  'src/agent/skill-packages.js', 'src/agent/skill-events.js', 'src/agent/skill-scheduler.js', 'src/agent/skill-replies.js', 'src/agent/skill-steps.js', 'src/agent/skill-runtime.js', 'src/agent/skill-entries.js',
   'src/agent/ui-theme.js', 'src/agent/ui-net.js', 'src/agent/ui-connectors.js', 'src/agent/ui-models.js', 'src/agent/ui-guide.js',
   'src/agent/ui-float.js', 'src/agent/ui-controls.js', 'src/agent/ui-spoiler.js', 'src/agent/ui-director.js', 'src/agent/ui-skills.js', 'src/agent/ui.js',
   'src/agent/ui-packs.js', 'src/agent/boot.js',

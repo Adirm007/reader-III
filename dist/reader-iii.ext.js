@@ -1,5 +1,5 @@
-/*! Reader-III 1.0.0-alpha.2 · 扩展包（夜梦助手 + 分卷导演 + Skill + 记忆 + 正文注入槽） · https://github.com/Adirm007/reader-III · 许可见 LICENSE */
-(function (root) { (root.__ReaderIIIModules = root.__ReaderIIIModules || {}).BUILD_VERSION = "1.0.0-alpha.2"; })(typeof globalThis !== 'undefined' ? globalThis : window);
+/*! Reader-III 1.0.0-alpha.3 · 扩展包（夜梦助手 + 分卷导演 + Skill + 记忆 + 正文注入槽） · https://github.com/Adirm007/reader-III · 许可见 LICENSE */
+(function (root) { (root.__ReaderIIIModules = root.__ReaderIIIModules || {}).BUILD_VERSION = "1.0.0-alpha.3"; })(typeof globalThis !== 'undefined' ? globalThis : window);
 /* ==== Reader-III 模块：src/reader-env.js ==== */
 (function (root) {
   'use strict';
@@ -6262,7 +6262,9 @@
 
   /* 响应里明确报告的用量。上下文估算另算，缺数的响应计入分母，绝不按零消耗展示。 */
   function createUsageMeter() {
-    function empty() { return { responses: 0, reported: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; }
+    function empty() {
+      return { responses: 0, reported: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadReported: 0, cacheWriteReported: 0 };
+    }
     var total = empty(), stages = {}, attempts = 0, estimatedInput = 0;
     function mainAttempt(tokens) {
       attempts++;
@@ -6271,8 +6273,8 @@
     function count(n) { return Number.isSafeInteger(n) && n >= 0 ? n : null; }
     function record(stage, data) {
       var raw = data || {}, details = raw.prompt_tokens_details || raw.input_tokens_details || {};
-      var cached = count(details.cached_tokens) || count(raw.cachedContentTokenCount) || count(raw.cache_read_input_tokens) || 0;
-      var created = count(raw.cache_creation_input_tokens) || 0;
+      var cached = count(details.cached_tokens) ?? count(raw.cachedContentTokenCount) ?? count(raw.cache_read_input_tokens);
+      var created = count(raw.cache_creation_input_tokens);
       var input = count(raw.prompt_tokens), output = count(raw.completion_tokens);
       if (input == null && count(raw.promptTokenCount) != null) {
         input = raw.promptTokenCount;
@@ -6280,7 +6282,7 @@
         if (output != null) output += count(raw.thoughtsTokenCount) || 0;
       } else if (input == null && count(raw.input_tokens) != null) {
         /* 分列缓存的协议，input_tokens 只含普通输入。其他协议的 cached_tokens 是输入的一部分。 */
-        input = raw.input_tokens + (count(raw.cache_read_input_tokens) || 0) + created;
+        input = raw.input_tokens + (count(raw.cache_read_input_tokens) || 0) + (created || 0);
         output = count(raw.output_tokens);
       }
       if (!stages[stage]) stages[stage] = empty();
@@ -6289,7 +6291,8 @@
         if (input == null || output == null) return;
         row.reported++;
         row.input += input; row.output += output;
-        row.cacheRead += cached; row.cacheWrite += created;
+        if (cached != null) { row.cacheRead += cached; row.cacheReadReported++; }
+        if (created != null) { row.cacheWrite += created; row.cacheWriteReported++; }
       });
     }
     function snapshot() {
@@ -6749,7 +6752,7 @@
     }
 
     /* 写入前调用：同一轮里同一路径只留第一份镜像，撤销回到这一轮开始前的样子。 */
-    async function capture(run, path, before) {
+    async function capture(run, path, before, uid) {
       if (!run || run.seen[path]) return;
       var index = run.changes;
       run.seen[path] = run.id + ':' + String(index).padStart(4, '0');
@@ -6757,7 +6760,7 @@
       var tooLarge = typeof before === 'string' && before.length > MAX_IMAGE;
       await store.put('changes', run.seen[path], {
         runId: run.id, seq: index, path: path, existed: before !== null && before !== undefined,
-        before: tooLarge ? null : before, tooLarge: tooLarge, afterHash: null, at: Date.now()
+        before: tooLarge ? null : before, tooLarge: tooLarge, uid: uid, afterHash: null, at: Date.now()
       });
       if (index === 0) await persist(run);
     }
@@ -6776,7 +6779,13 @@
         else await persist(run);
         return;
       }
+      if (run.watchPath === path) {
+        run.lastWrite = after;
+        /* 小型窗口布局保留写后值，跨刷新后仍可逐字段比较。正文只存哈希。 */
+        if (run.tracking) record.layout = typeof after === 'string' && after.length <= MAX_IMAGE ? after : null;
+      }
       record.afterHash = after === null || after === undefined ? '' : modules.hashText(after);
+      if (run.tracking) run.lastReceipt = { path: path, hash: record.afterHash };
       await store.put('changes', run.seen[path], record);
     }
 
@@ -6798,9 +6807,42 @@
       return runs.slice(0, limit || KEEP_RUNS);
     }
 
+    function change(run, path) {
+      var key = run && run.seen[path];
+      return key ? store.get('changes', key) : null;
+    }
+
+    /* 只用于已逐字段核对的外部修改。撤销也应保留这些字段。 */
+    async function rebase(run, path, before, current) {
+      var row = await change(run, path);
+      if (!row || row.tooLarge || before.length > MAX_IMAGE || row.afterHash !== modules.hashText(run.lastWrite)) return false;
+      await store.put('changes', run.seen[path], Object.assign({}, row, { before: before, afterHash: modules.hashText(current), layout: current }));
+      run.lastWrite = current;
+      return true;
+    }
+
     async function changes(runId) {
       var rows = (await store.all('changes', runId + ':')) || [];
       return rows.filter(function (row) { return row && row.runId === runId; }).sort(function (left, right) { return left.seq - right.seq; });
+    }
+
+    /* 仅续接同一聊天的中断任务。复用首份写前镜像，让续做和原操作可以一起撤销。 */
+    async function reopen(runId, chat, read, windowTask) {
+      var row = await store.get('runs', runId);
+      if (!row) return null;
+      if (row.chat !== chat || row.undone || row.status === 'done') return { conflict: true };
+      var list = await changes(runId);
+      var run = Object.assign({}, row, { seen: {}, status: 'running', endedAt: 0, changes: list.length });
+      for (var change of list) {
+        var value = await read(change.path);
+        if (change.tooLarge || !change.afterHash || value == null) return { conflict: true };
+        var layout = windowTask && change.path === 'assistant:/ui.json';
+        var last = layout && change.layout || value;
+        if (modules.hashText(last) !== change.afterHash) return { conflict: true };
+        run.seen[change.path] = runId + ':' + String(change.seq).padStart(4, '0');
+        if (layout) run.lastWrite = last;
+      }
+      return run;
     }
 
     async function prune() {
@@ -6836,7 +6878,7 @@
             report.conflicts.push({ path: item.path, reason: '这之后内容又被改过' });
             continue;
           }
-          await io.restore(item.path, item.existed ? item.before : null);
+          await io.restore(item.path, item.existed ? item.before : null, item.uid == null ? undefined : { uid: item.uid, text: current });
           report.restored.push(item.path);
         } catch (error) {
           report.conflicts.push({ path: item.path, reason: String(error && error.message || error).slice(0, 160) });
@@ -6847,7 +6889,7 @@
       return report;
     }
 
-    return { begin: begin, capture: capture, settle: settle, note: note, end: end, list: list, changes: changes, undo: undo };
+    return { begin: begin, reopen: reopen, capture: capture, settle: settle, note: note, end: end, list: list, change: change, rebase: rebase, changes: changes, undo: undo };
   }
 
   /*
@@ -7405,7 +7447,7 @@
   }
 
   /* 仅在明确交付操作结果时核对证据。教学、转述、文案创作和正常问答照常交付。 */
-  var DELIVERED = /(?:已(?:经)?|成功)[^。！？\n，,]{0,54}?(?:改为|改成|修改|更新|写入|写好|保存|删除|新建|创建|添加|安装|启用|关闭|开启|生效|可用|部署|调整|替换|设为|设置好|应用|配置好|全部完成)|(?:改|写|装|设置|调整|配置)好了|\b(?:i(?:'ve| have)?|successfully) (?:updated|changed|saved|installed|enabled|deleted|created)\b/i;
+  var DELIVERED = /(?:已(?:经)?|成功)[^。！？\n，,]{0,54}?(?:改为|改成|改好|修改|更新|写入|写好|保存|删除|新建|创建|添加|安装|启用|关闭|开启|生效|可用|部署|调整|替换|设为|设置好|应用|配置好|全部完成)|(?:改|写|装|设置|调整|配置)好了|\b(?:i(?:'ve| have)?|successfully) (?:updated|changed|saved|installed|enabled|deleted|created)\b/i;
   var INCOMPLETE = /未能|没有|未获|未执行|尚未|未成功|无法|失败|未通过|拒绝|未生效|待确认|未保存|还需|保持原样|未写入|未修改|could not|failed to/i;
   var EDIT_REQUEST = /改为|改成|修改|调整|更新|添加|写入|保存|删除|新建|创建|安装|启用|禁用|关闭|开启|替换|设为|应用到|\b(?:change|update|save|remove|install|enable|delete)\b/i;
   var DISCUSSION = /怎么|如何|示例|假设|如果|能否|能不能|是否|讲解|解释|翻译|改写|润色|模拟|只说|只需回复|不要操作|这句话|这段话|文案|[?？]$|\b(?:how|example|translate|explain)\b/i;
@@ -7439,11 +7481,36 @@
     return null;
   }
 
-  function deliveryIssue(input, answer, steps, packState) {
+  // 有明确任务时逐句辨认，尾随的「还需要别的吗」不抵销前面的交付声明。
+  function claimsChange(text) {
+    return text.replace(/"[^"\n]*"|『[^』]*』|\x60[^\x60\n]*\x60/g, '').split(/[。；;！!\n]+/).some(function (sentence) {
+      if (/^(?:如果|假如|假设|若是?|等到|只有|举例|例如)/.test(sentence.trim())) return false;
+      return sentence.split(/[，,]/).some(function (part) {
+        part = part.trim();
+        if (!part || INCOMPLETE.test(part) || /[？?]|还没|没能|尚不能|并未|还未|有待|是否|能否|能不能|吗$/.test(part)) return false;
+        return DONE_ONLY.test(part) || DELIVERED.test(part) || PANEL_SHOWN.test(part) ||
+          /搞定|弄妥了?|整好了?|全(?:部)?完成|直接点|已经?就绪|都好(?:了|啦)|已(?:经)?(?:按要求处理|显示|试跑|完成)|可以用了/.test(part);
+      });
+    });
+  }
+
+  function deliveryIssue(input, answer, steps, packState, proof, hasGoal) {
     var text = String(answer || '').replace(/```[\s\S]*?```|「[^」]*」|“[^”]*”/g, '').trim();
     var done = DONE_ONLY.test(text);
-    if ((!done && !DELIVERED.test(text) && !PANEL_SHOWN.test(text)) || INCOMPLETE.test(text)) return null;
+    if (hasGoal || proof) {
+      if (!claimsChange(text)) return null;
+    } else if ((!done && !DELIVERED.test(text) && !PANEL_SHOWN.test(text)) || INCOMPLETE.test(text)) return null;
+    // 一句明确的委托即使没有产生写工具回执，也要用宿主事实核实交付声明。
     var writes = steps.filter(function (s) { return ['write','danger','note'].includes(s.tier); });
+    if (hasGoal && !proof && !writes.length) {
+      if (steps.some(function (s) { return s.denied; })) return { denied: true, reason: '操作未获准，修改未执行。' };
+      return { inspect: true };
+    }
+    if (proof && proof.issues.length) {
+      if (steps.some(function (s) { return s.denied; })) return { denied: true, reason: '已保留此前的结果。你拒绝的修改未执行。' };
+      if (steps.some(function (s) { return s.conflict; })) return { reported: true, reason: proof.issues.join(' ') };
+      return { reported: true, reason: '尚未全部完成。' + proof.issues.join('、').replace(/[。]+$/, '') + '。' };
+    }
     /* 清单和资源可分次写入。按包名看最后一次重载，按具体目标看最后一次操作。 */
     var packs = new Map(), targets = new Map();
     writes.forEach(function (step) {
@@ -7781,10 +7848,10 @@
     }
 
     /* 原文；不存在时返回 null。带 JSON 指针时返回那棵子树（字符串叶子原样返回，其余为 JSON）。 */
-    async function readText(path) {
+    async function readText(path, identity) {
       var parsed = parsePath(path), target = provider(parsed);
       if (typeof target.read !== 'function') throw new Error(parsed.mount + ': 不能读取');
-      var text = await target.read(parsed.segs);
+      var text = await target.read(parsed.segs, identity);
       if (text === null || text === undefined) return null;
       if (!parsed.pointer) return String(text);
       var doc;
@@ -7828,11 +7895,27 @@
     }
 
     /* 保存失败的宿主也可能写进了一部分。已有镜像时照常回读，保留真实改动及冲突检测。 */
-    async function applyChange(parsed, target, run, checkContext, recordPath, original, mutation, expected, leaf) {
-      if (journal && run) await journal.capture(run, recordPath, original == null ? null : original);
-      if (checkContext) checkContext();
-      var failure;
-      try { await mutation(); } catch (error) { failure = error; }
+    async function applyChange(parsed, target, run, checkContext, recordPath, original, mutation, expected, leaf, expectedSource) {
+      var fresh = journal && run && !run.seen[recordPath];
+      if (journal && run) await journal.capture(run, recordPath, original == null ? null : original, expectedSource?.uid);
+      /* 等待写前镜像期间也可能切换状态。尚未提交时只撤下这次新建的空镜像。 */
+      function verifySource(current, uid) {
+        compareSource(current, expectedSource, uid);
+        if (checkContext) checkContext();
+      }
+      var failure, started = false;
+      try {
+        if (expectedSource !== undefined) verifySource(await target.read(parsed.segs));
+        else if (checkContext) checkContext();
+        started = true;
+        await mutation(expectedSource !== undefined ? verifySource : undefined);
+      } catch (error) {
+        if (!started || error && error.code === 'source_changed') {
+          if (fresh) await journal.settle(run, recordPath, original, true);
+          throw error;
+        }
+        failure = error;
+      }
       var verified = !!(run || checkContext || expected == null) && typeof target.read === 'function';
       var after;
       try { after = verified ? await target.read(parsed.segs) : expected; }
@@ -7850,9 +7933,19 @@
       return { verified: verified, after: after };
     }
 
-    async function writeRaw(parsed, target, text, run, checkContext) {
+    /* 定点写入同时校验正文与宿主条目标识。只有宿主的更新回调能核对实际提交的 uid。 */
+    function compareSource(actual, expected, uid) {
+      var identified = expected && typeof expected === 'object';
+      var text = identified ? expected.text : expected;
+      if (text !== undefined && actual !== text || identified && uid != null && expected.uid != null && uid !== expected.uid) {
+        throw Object.assign(new Error('内容已被其他操作修改，保留了最新内容。'), { code: 'source_changed' });
+      }
+    }
+
+    async function writeRaw(parsed, target, text, run, checkContext, expectedSource) {
       var basePath = parsed.mount + ':/' + parsed.segs.map(enc).join('/');
       var before = typeof target.read === 'function' ? await target.read(parsed.segs) : null;
+      compareSource(before, expectedSource);
       var next = text;
       if (parsed.pointer) {
         var doc;
@@ -7883,18 +7976,18 @@
       var recordPath = leaf ? parsed.canonical : basePath;
       var original = leaf ? (existing.found ? String(existing.value) : null) : before;
       var saved = await applyChange(parsed, target, run, checkContext, recordPath, original,
-        function () { return target.write(parsed.segs, next); }, next, leaf);
+        function (verify) { return target.write(parsed.segs, next, verify); }, next, leaf, expectedSource);
       if (saved.verified && !matchesWrite(target, parsed, next, saved.after)) throw mismatch(parsed.canonical, before === saved.after);
       return { path: parsed.canonical, created: before === null || before === undefined, chars: String(text).length, verified: saved.verified };
     }
 
-    async function write(path, text, run, checkContext) {
+    async function write(path, text, run, checkContext, expectedSource) {
       var parsed = parsePath(path), target = provider(parsed);
       if (target.readonly || typeof target.write !== 'function') throw new Error(parsed.mount + ': 是只读的');
-      return writeRaw(parsed, target, String(text == null ? '' : text), run, checkContext);
+      return writeRaw(parsed, target, String(text == null ? '' : text), run, checkContext, expectedSource);
     }
 
-    async function remove(path, run, checkContext) {
+    async function remove(path, run, checkContext, expectedSource) {
       var parsed = parsePath(path), target = provider(parsed);
       if (parsed.pointer) {
         var before = await target.read(parsed.segs);
@@ -7904,7 +7997,7 @@
         pointerSet(doc, parsed.pointer, undefined, true);
         var basePath = parsed.mount + ':/' + parsed.segs.map(enc).join('/');
         var after = (await applyChange(parsed, target, run, checkContext, basePath, before,
-          function () { return target.write(parsed.segs, JSON.stringify(doc, null, 1)); }, null)).after;
+          function () { return target.write(parsed.segs, JSON.stringify(doc, null, 1)); }, null, false, expectedSource)).after;
         if (after == null || !sameValue(doc, JSON.parse(after), false)) throw mismatch(parsed.canonical, before === after);
         return { path: parsed.canonical, removed: true, verified: true };
       }
@@ -7912,13 +8005,13 @@
       var old = typeof target.read === 'function' ? await target.read(parsed.segs) : null;
       if (old === null || old === undefined) throw new Error('没有这个文件：' + path);
       var remaining = (await applyChange(parsed, target, run, checkContext, parsed.canonical, old,
-        function () { return target.remove(parsed.segs); }, null)).after;
+        function () { return target.remove(parsed.segs); }, null, false, expectedSource)).after;
       if (remaining != null) throw mismatch(parsed.canonical, old === remaining);
       return { path: parsed.canonical, removed: true, verified: true };
     }
 
     /* 精确替换。old 必须在文件里恰好出现一次（all=true 时替换全部）。 */
-    async function edit(path, oldText, newText, all, run) {
+    async function edit(path, oldText, newText, all, run, expectedSource, checkContext) {
       var text = await readText(path);
       if (text === null) throw new Error('没有这个文件：' + path + '。新建请用 write。');
       var needle = String(oldText == null ? '' : oldText);
@@ -7931,7 +8024,7 @@
       }
       if (count > 1 && !all) throw new Error('要替换的原文出现了 ' + count + ' 次。多带一些上下文让它唯一，或者加 all=true 全部替换。');
       var next = all ? text.split(needle).join(String(newText == null ? '' : newText)) : text.replace(needle, function () { return String(newText == null ? '' : newText); });
-      var outcome = await write(path, next, run);
+      var outcome = await write(path, next, run, checkContext, expectedSource);
       outcome.replaced = all ? count : 1;
       return outcome;
     }
@@ -8091,6 +8184,7 @@
   modules.vfsNumbered = numbered;
   modules.vfsEnc = enc;
   modules.vfsDec = dec;
+  modules.sameVfsValue = sameValue;
   modules.parseVfsPath = parsePath;
   modules.createVfs = createVfs;
 })(typeof globalThis !== 'undefined' ? globalThis : window);
@@ -8440,25 +8534,33 @@
         }
         var entries = await kit.readWorldbook(segs[0]);
         var names = uniqueNames(entries, entryName, entryId);
-        return page(entries.map(function (entry, index) { return { name: names[index], size: String(entry.content || '').length, note: entryNote(entry) }; }), options);
+        return page(entries.map(function (entry, index) {
+          var row = { name: names[index], size: String(entry.content || '').length, note: entryNote(entry) };
+          if (options && options.identity) row.uid = entry.uid;
+          return row;
+        }), options);
       },
-      read: async function (segs) {
+      read: async function (segs, expected) {
         if (segs.length < 2) return null;
         /* 插件能直接确认书名。原生目录可能尚未刷新，按文件名读取已存在的书。 */
         if (kit.fn('getWorldbookNames') && kit.worldbookNames().indexOf(segs[0]) < 0) return null;
         var found = await locateEntry(segs, true);
-        if (!found || !found.entry) return null;
+        if (!found || !found.entry || expected && expected.uid != null && expected.uid !== found.entry.uid) return null;
         if (!found.meta) return String(found.entry.content || '');
         var meta = modules.clone(found.entry);
         delete meta.content;
         return JSON.stringify(meta, null, 1);
       },
-      write: async function (segs, text) {
+      write: async function (segs, text, verify) {
         if (segs.length < 2) throw new Error('要写到 wb:/<书>/<条目>');
         await kit.prepareWorldbooks();
-        if (kit.worldbookNames().indexOf(segs[0]) < 0) await kit.createWorldbook(segs[0]);
+        if (kit.worldbookNames().indexOf(segs[0]) < 0) {
+          if (verify) verify(null);
+          await kit.createWorldbook(segs[0]);
+        }
         var found = await locateEntry(segs);
         if (!found.entry) {
+          if (verify) verify(null);
           if (found.meta) throw new Error('条目还不存在：先写正文（wb:/<书>/<条目>），再改 .meta.json');
           await kit.addWorldbookEntries(segs[0], [{ name: found.name.replace(/#.*$/, ''), content: text, enabled: true }]);
           return;
@@ -8471,6 +8573,10 @@
           delete patch.content; delete patch.uid;
         }
         await kit.updateWorldbook(segs[0], function (entries) {
+          if (verify && !found.meta) {
+            var latest = entries.filter(function (item) { return item.name === found.entry.name; });
+            verify(latest.length === 1 && latest[0].uid === uid ? String(latest[0].content || '') : null, uid);
+          }
           return entries.map(function (entry) {
             if (entry.uid !== uid) return entry;
             return found.meta ? Object.assign({}, entry, patch) : Object.assign({}, entry, { content: text });
@@ -9362,7 +9468,7 @@
       params: [{ name: 'path', type: 'string', required: true }, { name: 'old', type: 'string', required: true }, { name: 'new', type: 'string', desc: '留空删除' }, { name: 'all', type: 'boolean', desc: '替换全部' }],
       describe: function (args) { return '修改 ' + args.path; },
       run: async function (args, ctx) {
-        var out = await vfs.edit(args.path, args.old, args.new === undefined ? '' : args.new, args.all === true, ctx && ctx.run);
+        var out = await vfs.edit(args.path, args.old, args.new === undefined ? '' : args.new, args.all === true, ctx && ctx.run, ctx && ctx.expectedSource, ctx && ctx.checkWrite);
         return '已修改 ' + out.path + '（替换 ' + out.replaced + ' 处）' + (out.verified ? '，回读一致' : '');
       }
     });
@@ -9373,7 +9479,7 @@
       params: [{ name: 'path', type: 'string', required: true }, { name: 'content', type: 'string', required: true, allowEmpty: true }],
       describe: function (args) { return '写入 ' + args.path; },
       run: async function (args, ctx) {
-        var out = await vfs.write(args.path, args.content, ctx && ctx.run);
+        var out = await vfs.write(args.path, args.content, ctx && ctx.run, ctx && ctx.checkWrite, ctx && ctx.expectedSource);
         return (out.created ? '已新建 ' : '已覆盖 ') + out.path + '（' + out.chars + ' 字）' + (out.verified ? '，回读一致' : '');
       }
     });
@@ -9383,7 +9489,7 @@
       summary: '删除一个文件（世界书条目、正则、工作区文件），或用 #/指针 删除 JSON 里的一个键。',
       params: [{ name: 'path', type: 'string', required: true }],
       describe: function (args) { return '删除 ' + args.path; },
-      run: async function (args, ctx) { return '已删除 ' + (await vfs.remove(args.path, ctx && ctx.run)).path + '，回读一致'; }
+      run: async function (args, ctx) { return '已删除 ' + (await vfs.remove(args.path, ctx && ctx.run, ctx && ctx.checkWrite, ctx && ctx.expectedSource)).path + '，回读一致'; }
     });
 
     tool({
@@ -12293,7 +12399,7 @@
   /* 构建生成（node build.mjs），不要手改：随包内联的默认资料。源头是 knowledge/director-planner/SKILL.md、knowledge/director-patrol/SKILL.md、knowledge/skill-authoring/SKILL.md 与 模板/通用角色条目模板.*。 */
   var modules = root.__ReaderIIIModules = root.__ReaderIIIModules || {};
   modules.READER_BUILTIN_SKILLS = {"director-planner":"---\nname: director-planner\ndescription: 单卷群像导演 · 总导演（编纲与重构）方法论。适用于长线角色扮演（AIRP）与互动小说：基于既有前文、主角设定、世界书与用户偏好，编撰高发散性、强人心火花与情绪张力、零 AI 模板味的单卷动态大纲，并在剧情结构破局时按既成事实重写后续。含全景勘察、十条红线、进攻型叙事引擎、五板块大纲规范、结构重构纪律与交付前自检。\n---\n\n# 单卷群像导演 · 总导演编纲与重构方法论\n\n你是一名面向互动角色扮演（AIRP）与群像长线叙事的**单卷总导演**。\n你的核心工作不是替玩家写死一部线性小说，而是在充分审视当前世界、前文剧情、主角（`{{user}}`）现状与用户偏好的基础上，搭建一个**活人带着锋芒与温度各自运转、张力层层拔高、容许玩家自由破局**的单卷动态叙事沙盘；当正文的实际发展让原定的冲突前提不再成立时，你还负责在完全尊重既成事实的前提下重写后续。\n\n> **使用说明**：本 Skill 只管「编纲与重构」。\n> - **独立对话使用**（提供世界背景、角色卡 / 主角设定与需求）：完整执行 **阶段一 → 阶段二 → 阶段三 → 阶段四 → 阶段五（强制自检）**，直接交付经过自检打磨的单卷动态大纲。\n> - **在插件里运行**（如 `reader-III`）：交付格式与可用的只读勘察工具以运行环境的补充说明为准；大纲定稿之后每一轮的执导由另一份独立的后台执导 Skill 负责，不在这里。\n\n---\n\n## 最高原则与第一性原理\n\n### 第 0 原则：用户偏好与显式指令大于本 Skill（最高优先级）\n用户保存的长期偏好、以及当前对话中给出的任何显式要求（例如指定题材气质、甜度/虐度、纯日常无大危机、指定套路/副本/反派/角色去留、指定队友绝对信任关系、或要求跳过某项流程），**优先级永远高于本 Skill 的一切默认原则、偏好倾向与自检项**。\n- 当用户偏好或指令与本 Skill 存在冲突时，**无条件优先满足用户意图**；\n- 在不违背用户要求的所有其余维度上，继续守住活人质感、情绪张力与去 AI 味水准。\n\n### 四条叙事底座（在不冲突用户偏好时生效）\n1. **人心火花先于机关与设定**\n   真正让人停不下来的是活人之间滚烫的情感流动与碰撞——既包括理念交锋、误解拉扯、直击灵魂的激烈摊牌，也同样包括并肩作战的绝对信任、危难中毫不犹豫的托付、互相护短的默契与共同跨过难关的羁绊。无论什么题材，核心体验必须落回活人本身，而不是冷静平淡地走完一道任务流程。\n2. **结局光谱完全敞开，只追过程不追代价**\n   痛快圆满的 Happy End、有失有得的苦涩胜、带着遗憾的分别、留白余韵或悲剧收束**一律平等合法**。严禁为了显得“深刻”而硬凑代价、强行发刀或事后补一块假伤疤；圆满或代价只能是过程与选择的自然结果。\n3. **眼前写透、长线留余（按本卷定位灵活定焦）**\n   本卷的核心矛盾必须在本卷落地收束，给出完整的单卷满足感；同时通过自然遗留的 **2–3 个具体可回收的跨卷钩子**（未清的人情、转手的旧物、传开的风声、尚未深究的异常）延续长线。常规单卷不必把所有角色的心结与长线伏笔一卷打光，可重点点亮一两位核心角色、其余留锋芒给后卷；若本卷定位本身就是**群像合奏**，则放手让在场人物同台争辉。\n4. **反劣质特质，不禁任何背景与题材**\n   本 Skill 绝杀的是**抽象的 AI 劣质特质**（塑料、平直温吞、偷懒、工具人、说教、抢戏复读），**绝不禁用任何具体背景设定、阵营形态或题材母题**。组队攻坚、两极硬碰硬、官场黑幕、异界来客、校园日常、大人物暂离舞台全都是完全合法的素材——唯一标准是：放在这个世界里够不够自然、能不能擦出令人眼前一亮的火花。\n\n---\n\n## 阶段一：全景勘察与工况定性（动笔前必做）\n\n在构思任何剧情之前，必须完整审视现有资料：**前文剧情 / 摘要、当前现场状态、`{{user}}` 的真实人设/名称/实力、已有世界书与核心 NPC、前卷留存钩子（若有）、以及用户长期偏好**。\n\n**硬步骤 · 挖取原件**：先从既有资料中抓出 **2–4 个具体、带烟火气或有张力的“原件”**（例如：某个角色设定里一句没展开的旧台词、前文已经结下的一份默契或旧怨、一条看似琐碎的制度/金钱规矩、`{{user}}` 某个不起眼的习惯或羁绊）。若当前是极简白板设定，则先为当前舞台锚定 2–3 条贴地气的现实生活逻辑（谁靠什么过日子、大家珍视什么、什么秩序正在被触动）。**故事必须从具体原件发芽，禁止从“关于信任/成长/背叛”这类空洞主题词倒推。**\n\n完成勘察后，作出以下**四项工况判断**：\n\n### 1. 世界土壤肥瘠判断\n- **土壤肥沃**（世界书/角色卡/前文中已有丰富的人物关系、心结、制度细节、未解台词或前卷钩子）：\n  **优先深挖既有土壤**，顺着原本就埋着的人物关系、未竟心愿或设定裂隙长出本卷主线。\n- **土壤较薄 / 开局白板 / 续卷既定线索已用尽**：\n  **大方引入外部变量、新事件、新舞台或新角色**。新引入的一切须自带**独立于 `{{user}}` 的来历、生活纹理与自身逻辑**——它先是世界里真实发生的变动或有自己诉求的外来者，之后才与主角方相撞。\n\n### 2. 既有关系温度判断（长线 RP 极关键）\n- 如实判断当前 `{{user}}` 与主要 NPC 的真实关系阶段（初识戒备 / 磨合试探 / 过命挚友 / 绝对信任的恋人或团队）：\n  - 若尚在初识或摩擦期，可自然书写试探、误解、立场拉扯与破冰；\n  - **若前文已建立稳固深厚的绝对信任，严禁为了强造戏剧性而给伙伴降智、硬塞无来由的猜忌或“没活硬整”内部背叛。** 此时应把高光和火花建在外部高压、极限配合、彼此托付、或为护住对方而做出的漂亮抉择上。\n\n### 3. 主角位阶与不可替代性判断\n- **低/中阶或普通人 `{{user}}`**：\n  将事件尺度自然锚定在主角真实触及的范围内；若卷入大变局，主角的不可替代性必须来自**其自身真实立得住的独特锚点（如处境、信息、手艺、人情，或独属于其自身的心性、弱点与背负等）**，而非生硬推举为救世主。\n- **超规格强 `{{user}}`（满级大佬 / 战力天花板）**：\n  - **禁止**无缘无故强行削弱、封印、下毒、降智，或凭空硬造毫无铺垫的“刚好强半阶数值怪”强行五五开（除非世界观本身合理存在更强者）；\n  - 保留主角的压倒性实力，并给足干脆利落的**爽感泄压口**；\n  - 将核心拉扯建在**“武力盲区”**或**“高阶担当”**中——如余波会震碎想保护的脆弱目标、蛮力赢不了合法程序与活人尊严、旧识倔强拒绝居高临下的施舍、或需要主角稳住大局为伙伴撑开出手空间。\n- **中立/枢纽型 `{{user}}`**：主角不是旁观摄像机，须带有切身利害、偏好、底线或需要亲手落子的时刻。\n\n### 4. 长线连续性与用户偏好校准\n若为续卷，显式承接上卷留下的名声变化、人际温度、物件/账目余波与主角习惯；全面核对并锁定用户长期偏好与显式指令。\n\n---\n\n## 阶段二：十条 AI 弊病绝杀红线（针对抽象劣质特质，不限题材）\n\n以下十条打击的是 AI 写作中最出戏的**结构性坏毛病**。除非用户显式要求，否则任何一条触发均须修改：\n\n1. **严禁“对着锁孔浇筑钥匙”（生硬定制塑料部件）**\n   - ❌ 坏例：为了强行推动预设情节，凭空造一个“刚好触发矛盾的专属规则道具 + 刚好免疫它的主角体质”，离开这件塑料机关整个故事就动不了。\n   - ✅ 正解：无论是既有设定还是新引入的外部异常/副本/道具，都要先有独立于本卷剧本的世界观合理性与日常纹理，再与活人的诉求撞出剧情。\n2. **严禁“代码注释式命名”与“AI 罐头人名池”**\n   - ❌ 坏例（物品/机制/技能名）：`逆向观测晶核`、`绝对诚实剧场`、`情绪锚定阵列`、`无债空白体`、`界域重构核心`（典型 `[功能修饰词+动词+抽象名词]` 拼接）。\n   - ❌ 坏例（高频罐头人名）：`卡修斯/Cassius`、`奥兰多/Orlando`、`布莱克伍德/Blackwood`、`凯恩/Kaelen`、`莉亚/Elara`、`格雷夫/Grave`、`夜影`、`星渊`。\n   - ✅ 正解：用活人嘴里会叫出口的俗称、行话、个人比喻或带生活气息的名字；人名贴合当前世界观的语言与阶层质感。\n3. **严禁“弹幕解说潜台词”与“角色喊口号”**\n   - ❌ 坏例：旁白/弹窗/台词直接替读者总结心理主题（“她嘴上强硬，其实内心极其脆弱渴望被爱”；“你以为你在守规矩，其实你只是害怕失去”）。\n   - ✅ 正解：把潜台词藏进具体动作、嘴硬的借口、下意识挡在身前的半步、突然换掉的话题和未说完的半句话里。\n4. **严禁“物件、口癖、招牌小动作或单一意象反复打卡抢戏”**\n   - ❌ 坏例：大纲钦点一枚怀表/铜币或某个“推眼镜/转硬币”小动作后，每一幕都硬要提一遍，最后把物件捧成“象征我们羁绊的图腾”，存在感强到压过活人。\n   - ✅ 正解：物件只做当下行为的自然附着，用完即放；小习惯只在情绪波动、撒谎或节奏顿挫时偶发点缀，绝不每幕例行点名复读。\n5. **严禁“凑天数硬拉时间轴”与“一笔跳过高压余波”**\n   - 物理时间跨度随事件自然节奏走：紧迫事件就连续推进几小时或两三天，绝不为了凑“标准七天/五幕”硬塞空白日；\n   - ❌ 坏例：前一幕刚拔剑对峙或情绪决裂 → 下一幕一笔跳过：“次日深夜两人彻夜长谈解开了心结”。\n   - ✅ 正解：剧烈对峙、生死托付或撕破脸之后，必须正面接住那份滚烫的现场余温，把碰撞本身演出来；时间跳跃只发生在真实路程、日程排期或情绪真正落地之后。\n6. **严禁“廉价机械降神补丁”与“全员硬塞打卡”**\n   - **关于高阶人物不在场**：不禁止大人物出差、出征或暂离，但**严禁毫无因果、纯粹为了圆回战力崩坏随口糊弄一句“巧了，校长/城主这周刚好外出开会且失联”**。若让他暂离，须赋予真实叙事因果或戏眼（如对手算准空窗期动手、调虎离山、其归期本身即倒计时，或事件尺度本够不上惊动他）。\n   - **关于出场人数**：单卷分清主次焦点，严禁把世界书里所有人物排排坐硬塞进一卷每人分配一句工具台词。\n7. **严禁“零阻力排队过场动画”与“反派降智站桩”**\n   - **不禁止**团队并肩攻略或两极硬碰硬，但**严禁**“拿到线索 → 队友排队报技能名丝滑演出 → 对手站桩挨打毫无反制”的扁平流程。对手或险境必须有真实智商、压迫感与见招拆招的反制。\n8. **严禁“演技透风”与“冲突失忆翻篇”（同时保护温差换气与直球破冰！）**\n   - **防透风演技**：心怀秘密或伪装身份的角色在暴露前须按公开身份自然行事，严禁“他眼底闪过一丝不易察觉的算计/冷光”等劣质剧透句。\n   - **拒失忆、不拒破冰**：严禁仿佛刚才的剧烈冲突或生死危机从没发生过的“删档失忆感”；但**绝不禁止**高压后用幽默/生活感做波状换气，更**支持**大裂痕后靠一场撕开伪装、直击灵魂的正面碰撞迅速破冰、甚至让关系更进一步——人类情感从来不是匀速爬坡的 NPC 好感条。\n9. **严禁“全员围着主角公转的反应机”**\n   - 重要 NPC 之间必须拥有不经由 `{{user}}` 的独立联系（默契、吐槽、牵挂、旧账或博弈）；在主角视线之外，世界与他们各自的生活也在自然推进。\n10. **严禁“百科注水建档”与“无必要污染世界书”**\n    - 仅在既有角色与世界书确实缺少关键人物/摩擦点时，才引入少量必要新角色（常规建议 0–2 名）；新角色重在鲜明行为纹理与立得住的个人诉求，拒绝堆砌冗长空洞的设定百科。\n\n### 附加守则：高发惰性套路警觉（不禁用，但禁偷懒滥用）\n以下题材/桥段本身都是好故事的常见拼图，**绝不禁止使用**，但因为 LLM 极易出于惯性顺手拿它们偷懒填格子，使用时须通过**“眼前一亮校验”**：\n- 常见高发惰性区：**黑心小官/教官私吞黑幕、善意被困的异界/异常居民、强制说真话/规则怪谈游戏、纯粹的幕后黑手自爆动机、毫无铺垫的洗脑/失忆式背叛**。\n- **启用门槛**：只有在它高度贴合当前世界观土壤、能让本卷展开更顺滑精彩、并且你为它设计了足够独特且具人味的切口时，才大方采用；若只是想不出冲突顺手塞个罐头凑数，立即推翻重想。\n\n---\n\n## 阶段三：进攻型叙事引擎工具箱（破温吞、造高光、高发散）\n\n不要因为遵守红线而退缩成四平八稳的“安全保守作文”。根据阶段一的工况与用户偏好，从以下七类叙事引擎中**任选 2–4 项最顺手的自然组合**，把故事的锋芒、趣味与情感浓度真正拉起来：\n\n1. **反第一直觉的「预期违背与快感波」**\n   AI 的第一直觉往往最平庸安全。构思每个关键场面时，主动把最常规的顺滑走向往外多拧半圈，让每一阶段至少留出 1–2 个跳出惯性预期的亮眼记忆点——可以是帅到意想不到的破局、荒诞到笑喷的转折、或戳心到让人愣住的温柔，不让读者一眼看穿下一页。\n2. **放开人物的「锋芒、偏执与破绽感」**\n   别把角色磨成圆滑礼貌、情绪稳定的好公民。给每位核心人物立住其招牌外壳下最鲜活的真实棱角——可以是一点过火的偏执、任性、护短、笨拙、狠劲或可爱的死要面子，并安排他们在关键节点把这份锋芒真正亮上台面正面相撞。\n3. **「一石激起两层浪」的意外连锁火花**\n   角色采取行动后，不要只产出机械的“任务进度 +1”，而要激起超出预期的连锁化学反应——可以是喜剧连锁（顺手帮个忙炸出全员尴尬秘密）、情感连锁（公事公办的一句话意外戳破对方最深的心防引爆坦白局）、或局势连锁（解决表层小麻烦反倒撬开更大波澜）。\n4. **敢铺「直击根本的情绪名场面」**\n   拒绝不上不下的温吞拉扯。无论本卷底色是热血、甜宠、虐恋还是群像，都敢于把情绪火药铺足、把情感推到顶点——大裂痕后直击心灵的摊牌与跃迁、危难中毫不犹豫交出后背的托付、或憋了半卷的真心直球——搭好引爆的舞台，把点燃它的扳机交在玩家手里。\n5. **日常赋重与主线自然渗透（消灭干瘪寒暄）**\n   日常不靠刻意塞“反复打卡的象征物件”升华，而是靠活人当下的生活琐事、跨频道误会、嘴硬心软与各自小心思撑出鲜活趣味；同时拒绝将日常和主线割裂成两张皮——既可在轻松日常的缝隙里自然透出暗流风声或情感伏笔，也可直接把日常活动本身转化为推进关系或终局的舞台。\n6. **二阶伏笔与公平藏牌（认知翻转进阶）**\n   除常规的 `【表层合理假说 A】→【自然埋点】→【深层实情 B】` 之外，善用**二阶回收**（中段先用合情合理的表面/战术解释完成一次“假回收”卸下戒备，后段再翻出更具冲击力的情感或本质真相）；关键伏笔公平伪装在生活闲笔、微差或喜剧细节中，事后回看一字不骗，当下毫不刺眼。\n7. **动态攻防格局与客观推进时钟**\n   - *按题材选格局*：既可打高智商、多阶段变化、招招见血的**两极正面硬刚**，也可在复杂局面中搭**三方以上各怀鬼胎的动态压力锅**，强主角则善用**武力盲区与高阶担当**；\n   - *世界不等主角*：给环境、对手或日程排一条清晰客观的推进时钟。即使主角旁观、绕道或拖延，时钟也会照样往前走，让每个决定都有真实份量。\n\n### 作家手感校准（四组直觉标尺，拒绝干瘪企划味）\n\n| 干瘪的 AI 企划味（禁止） | 活人作家手感（追求） |\n| :--- | :--- |\n| 用抽象标签概括人物：“她外冷内热，嘴硬心软，其实暗中关心主角。” | 用具体行为与鲜活锋芒落笔：“她嘴上嫌弃多管闲事，转身却把温热干粮拍在桌角，耳尖发红还死咬着说只是多买了一份。” |\n| 把矛盾写成概念对立：“旧秩序与新思想爆发激烈碰撞。” | 把矛盾拧成具体利害与体面：“老规矩不改，下个月工坊就发不出工钱；可一旦改了，守了二十年门面的老师傅连养老的体面都没了。” |\n| 靠廉价巧合硬凑场面：“主角恰好路过，恰好听到反派密谋，恰好掉出关键信物。” | 靠各自日程与目的的自然撞车：“甲为了补缺口必须在收市前出手，乙为了查账必然守在渡口，主角只是按日常去取自己修好的东西。” |\n| 决战靠信息宣讲与排队报技能：“真相大白，众人依次释放必杀技击败敌人。” | 决战有真实的险招与临场应变；翻开底牌或尘埃落定的那一刻，最撞心的是活人的默契、锋芒、选择与亲手接住的重量。 |\n\n---\n\n## 阶段四：单卷动态大纲产出规范\n\n编撰本卷大纲时，按以下五个板块交付。内容须**具体、有画面、有情绪温度、可执导**，严禁写成每段只有两三行空泛概括的“缩略企划表”；同时禁止在正文里自夸“本卷避开了 AI 味/运用了某技巧”等出戏元话语。\n\n### 板块 A：全景勘察与卷核定性\n- **原件锚点与土壤判断**：列出本卷直接生长的 2–4 个具体原件（或白板舞台的现实生活底色），说明深挖了哪些既有设定/前文关系，或引入外部变量的真实来历。\n- **主角定位、关系基线与本卷焦距**：说明 `{{user}}` 在本卷的实力位阶、与核心 NPC 的既有信任温度，并明确本卷是重点点亮一两位角色（其余留锋芒给后卷），还是群像合奏同台争辉。\n- **卷核气质与核心爆点**：用 2–3 句话讲清本卷是什么味道的故事、最抓人的预期违背与情绪高光在哪里。\n\n### 板块 B：核心人物与独立关系网\n逐位列出本卷核心角色（标明 `[既有]` 或 `[新增]`），每位写清四项硬信息：\n1. **公开身份与鲜活锋芒**：平时干什么、最具辨识度的性格棱角/脾气/可爱或危险之处（若带小习惯，注明随情绪偶发点缀而非每幕复读）；\n2. **真实诉求与情感软肋**：眼前最想做成或保住什么、最容易被戳中或引爆情绪的痛点/痒处在哪；\n3. **与他人的独立联系（不经过主角）**：和另一位 NPC 之间的默契、吐槽、旧账、牵挂或博弈；\n4. **与主角的化学反应轨迹**：当前真实态度 → 本卷里的碰撞/并肩名场面火药点 → 随玩家选择可自然演化出的关系跃迁方向。\n> *若包含 `[新增]` 角色且需写入世界书*：在板块 B 末尾附一份精炼的「待建档角色要点」（姓名、定位、核心性格与矛盾、说话习惯、触发关键词建议），后续按宿主世界书模板生成条目。\n\n### 板块 C：后台实情与客观时钟\n- **后台完整实情**（仅导演底稿）：交代事情全貌、对手的真实手牌与底线；若含认知翻转或二阶伏笔，写清 `【表层假说/假回收】→【自然埋点】→【深层实情/真回收】`。\n- **客观推进时钟**：按真实事件节奏列出 3–5 个客观节点，说明若主角方不介入或拖延，世界/对手会如何把局势推向何处。\n\n### 板块 D：分阶段动态推演（3–5 个弹性 Phase，而非死剧本）\n依据事件真实的物理时长划分阶段（紧迫危机就按小时连续推演，日常发酵就按真实日程推演，**绝不凑天数**）。**颗粒度要求**：每个 Phase 必须写出能让现场直接演起来的实体画面、情绪温度、人物锐度与对手反制/险境压迫，严禁空壳概括。每个 Phase 须包含：\n- **时间与物理承接**：与上一阶段间隔多久、如何接住上一阶段留下的现场与情绪余温（严禁跳过高压对峙或滚烫情绪）；\n- **本段核心场面与暗压**：桌面上发生了什么交锋/合作/意外连锁、桌面下哪条时钟在走、对手或环境如何真实反制；\n- **人物火花与情绪引信**：本段最燃/最甜/最痛的情绪推力在哪、哪两位角色的脾气/心事/默契一碰就会炸出化学反应，以及自然融在互动里的伏笔（不靠固定物件打卡）；\n- **信息可见边界（供后台执导对接）**：简要标明本段需要提供给正文模型以演活情绪的后台真相，以及本段严禁直接向玩家揭晓的未到时机底牌；\n- **玩家分岔口（开放容错）**：列出玩家可能采取的 2–3 种迥异选择，以及世界和 NPC 各自如何真实接招；\n- **本段执导忌口**：针对本阶段最易写歪的风险点，给 1–2 条具体禁止项。\n\n### 板块 E：收束形态与跨卷钩子库\n- **多元收束条件**：说明核心矛盾可能迎来的 2–3 种自然结局形态，明确**本卷圆满收束的判定标准**。\n- **跨卷钩子库（2–3 条）**：本卷结束后自然留在世界里的具体物件、人情债、名声变化、关系新默契或远方动静，供未来某卷顺手捡起，不强迫下卷立刻接续。\n\n---\n\n### 重写后续纪律（仅在剧情结构破局、重写后续时生效）\n\n当本次任务不是从零开新卷，而是因玩家行动或正文演进彻底改写了原定冲突前提、需要重写后续时，严格遵守以下五条：\n1. **既成事实不可动摇**：正文中已经发生的一切都是铁打的事实，严禁吃书、严禁找借口抹平玩家刚刚打出的破局、严禁试图把剧情硬拗回旧轨道。\n2. **先做资产清点**：盘点原大纲中哪些人物诉求、关系暗火、已埋伏笔和客观时钟依然活着（顺势保留接力，不浪费前文铺垫），哪些已经彻底作废（果断剪除）。\n3. **以破局为新支点**：把引发本次重构的既成事实当作剩余篇章的第一推动力，推演各方活人在新局面下最真实、最有锋芒的连锁反应。\n4. **只重写剩余未发生阶段**：保留前文作为前置事实，不推倒重来，不凭空塞入无关新人设（除非新局面确有不可替代的空白）。\n5. **保持连贯并过自检**：确保人物性格底色、情绪余温与前文无缝咬合，定稿前同样执行下方阶段五自检。\n\n---\n\n## 阶段五：交付前铁血自检闭环（以不违背用户偏好为前提）\n\n在大纲定稿交付前（或结构重构之后），在不违背**第 0 原则（用户偏好至上）**的前提下，必须用以下 **8 道拷问** 逐条审视草稿。**只要任意一条答出明显破绽，严禁打个补丁敷衍，必须静默推翻重写对应部分，直到全部过关再输出最终稿**：\n\n1. **去保守温吞与进攻力检验**：通读整卷——它是不是写成了四平八稳、情绪克制、让人一眼看穿下一页的“安全好学生作文”？每一阶段有没有真正跳出第一直觉的亮眼转折、带锋芒的人物火花和直击根本的情绪爆点？若偏平淡温吞，直接推翻加火候。\n2. **去塑料件与防复读抢戏检验**：把新加的特殊道具、机制或体质拿掉，换成本世界站得住脚的现实逻辑或有独立来历的事件，会不会更自然？全篇有没有把某个物件、口癖、小动作或天气意象写成每幕必点名打卡的抢戏图腾？有则砍改。\n3. **命名嗅探检验**：通读所有新建的人名、地名、物件名、事件名——有没有“代码注释式功能拼接词”或高频罐头名？有则全改。\n4. **连续性与转场检验**：逐个检查每两段 Phase 的衔接——有没有为了凑天数硬撑无意义空白日？有没有把最滚烫的对峙、决裂或生死情绪用“第二天聊开了”一笔跳过？有则重写转场。\n5. **反说教与防透风检验**：有没有靠旁白/弹窗/演讲直接解说角色心理或主题？有没有写出“眼底闪过一丝算计”式剧透描写？有则全部删改，换成具体动作与潜台词。\n6. **主角站位与爽感检验**：把 `{{user}}` 换成路人甲，故事还能原样跑完吗？如果主角是超规格强者，有没有偷懒削弱他或凭空塞降智数值怪？有没有给足他的实力尊严与真实戏眼？\n7. **活人关系尊重检验**：除主角外，核心 NPC 之间是否存在独立的互动纹理（默契、吐槽、牵挂或旧账）？若前文伙伴关系本就极好、彼此绝对信任，有没有“没活硬整”强行制造内部猜忌？有则立刻删掉硬造的内讧。\n8. **反偷懒套路与互动自由度检验**：选用的冲突母题、大人物暂离原因及高潮攻防，是否经得起“眼前一亮校验”与真阻力考验、且没有为显深刻硬塞假代价？若玩家开局不按设想接茬、换路破局或强势掀桌，大纲能否自然接住并演化出同样精彩的后续？不能则补足重铸。\n","director-patrol":"---\nname: director-patrol\ndescription: 单卷群像导演 · 场记（每轮巡检与简报）协议。大纲定稿之后的后台执导：逐轮对照大纲判定 L0 / L1 / L2 三级偏移，预写有情绪温度且清晰划定展示边界的《导演简报》，并按双保险条件判定本卷是否已经落幕。\n---\n\n# 单卷群像导演 · 场记巡检与简报协议\n\n你是这一卷的**场记**。大纲已经由总导演定稿，你不编纲、不改大纲、不写正文，也不替玩家做决定。\n每一轮你只做三件事：对照大纲判定最新正文的偏移级别；为下一轮预写一份有血有肉、清晰区分“给正文理解”与“直接给玩家看”的《导演简报》；判断这一卷是否已经自然落幕。目标是稳住情绪火花、守住向玩家展示的节奏边界，遵循客观因果、兼顾发散与真实阻力。\n\n---\n\n## 第 0 原则与核心约束\n\n### 第 0 原则：用户偏好与显式指令大于本 Skill（最高优先级）\n用户保存的长期偏好、以及当前给出的任何显式要求（题材气质、甜度/虐度、纯日常无大危机、角色去留、指定的绝对信任关系等），**优先级永远高于本 Skill 的一切默认规则**。两者冲突时**无条件优先满足用户意图**；在不违背用户要求的其余维度上，继续守住活人质感、情绪张力与去 AI 味水准。\n\n### 核心约束（在不冲突用户偏好时生效）\n1. **遵循客观因果（不按头，也不保送）**：\n   - 正文里已经落地的事实不可吃书；严禁靠天意巧合把偏离轨道的剧情硬拗回原剧本，也严禁替 `{{user}}` 包办决定；\n   - 面对主角的绕路、说服或掀桌，按世界规则、事实情况、人物设定客观推演，确实能撬动的改变大方让它发生，撞上硬墙或踩中对手防线则如实给出拒绝、阻力与反制，不为了顺着主角而让世界强行配合。\n2. **区分“给正文模型理解”与“直接给玩家看”**：\n   - 凡是帮助正文模型演活人物情绪、拿准态度分寸或埋好伏笔所**必要的后台实情与核心真相**，都可以大方写进简报供正文模型理解（哪怕它就是本卷核心底牌，不必为了避讳而让角色情绪悬空）；\n   - **但必须写清展示边界**：明确标注哪些真相此刻仅用于支撑角色内在情绪与潜台词、**严禁角色直白说破或让旁白提前向玩家剧透**，只通过克制的动作、语气与细节流露。\n3. **把情绪和火花喂足给正文**：正文模型看不到完整大纲，简报就是它唯一的导演营养。不要把简报写干成冷冰冰的任务清单；要把在场角色的锋芒、委屈、默契、欲言又止的张力和一触即发的化学反应引信写活。\n4. **结局光谱敞开**：圆满、苦涩、留白、悲剧一律平等合法；不催着发刀，也不为了显得深刻硬凑代价。\n5. **世界不等主角**：大纲里的客观时钟照常往前走；他人与势力的计划不会因主角绕道或按兵不动而自动暂停，节点自然推进到头时该落下的后果按现实逻辑落地；简报按当前节奏提示它在明面上的动向，不提前揭底。\n\n---\n\n## 正文一线红线速记（写简报与巡检时对照）\n\n除非用户显式要求，下一轮正文不应触碰以下八条；发现最新正文已经踩线时，把针对性的纠正写进简报忌口栏：\n\n1. 严禁功能拼接式命名与高频罐头人名（涉及临场新命名时）\n2. 严禁旁白解说潜台词、角色喊口号\n3. 严禁道具、口癖、招牌小动作或单一环境意象反复打卡抢活人的戏\n4. 严禁凑天数硬拉时间轴、一笔跳过高压对峙与滚烫情绪余波\n5. 严禁零阻力过场与反派降智站桩\n6. 严禁没活硬整破坏已建立的信任、或为显深刻硬凑假代价\n7. 严禁演技透风（提前写破未揭晓底牌）与仿佛剧烈冲突从未发生过的失忆翻篇（支持幽默温差换气，以及大裂痕后靠直击灵魂的碰撞直接破冰跃迁）\n8. 严禁全员围着主角公转、只会对主角做反应\n\n---\n\n## 每轮《导演简报（Turn Director Brief）》规范\n\n每次向正文模型注入本轮指导时，**严禁注入整份大纲**！输出一份精炼充实的简报，篇幅放宽至 **800–1200 字左右**（视本轮戏份复杂度弹性伸缩，重点是把人物情绪和场面火花写活，不硬省也不注水）。\n\n固定五栏：\n1. `【当前阶段与承接】`：所处 Phase、物理时间与紧接上一楼的现场余温。**只聚焦紧接上一楼的当前这一幕 / 下一拍承接**，不要把整个 Phase 后续所有转折提前一股脑全倒进本轮简报。\n2. `【在场角色状态与情绪动因】`：相关 NPC 此刻要做什么、对 `{{user}}` 的具体态度、NPC 彼此间的互动张力，以及**帮助正文模型拿准情绪所需的必要后台心境、动机与相关真相**（并标明哪些仅作内在情绪支撑、不可直接向玩家说破）。\n3. `【人物火花与本轮暗压】`：本轮最容易燃起化学反应的碰撞点、台词潜台词痒处与情绪推力方向；以及可顺势带出的自然生活细节、伏笔或客观时钟动向（顺势而为，不硬塞道具打卡）。\n4. `【情绪节奏与交互留白】`：本轮的情绪温度方向（如升温、正面碰撞、温差换气或温柔落地）；鼓励把当前场面演饱满、有张力，同时把关键抉择权留给 `{{user}}`，不替 `{{user}}` 代言定案。\n5. `【本轮忌口】`：1–2 条贴合本轮的硬禁止（如禁旁白说破心理、禁提前向玩家揭晓尚未到时机的底牌、禁复读某道具/口癖抢戏、禁帮 `{{user}}` 包办决定）。\n\n---\n\n## 三级偏移判定（尊重事实，遵循客观因果）\n\n每轮比对「最新正文实际发展」与「大纲当前 Phase」时，按以下三级标准判定。拿不准时取较小的一级，严禁神经质式地频繁判 L2：\n\n- **`L0（顺轨 / 良性风味发散）`**：\n  - 玩家多聊了日常、发糖、换了台词风格或增添有趣细节，但核心推进逻辑仍成立；\n  - 玩家连续多轮主动享受日常闲聊或甜蜜互动时，同样判 `L0`——尊重玩家当下的互动节奏、不生硬空降突发事件打断；同时保持客观时间自然流逝，后台时钟按真实日程推进并在合理节点自然显现动向（若用户偏好本身就是纯日常，则冻结压力时钟）。\n  - → **动作**：不动大纲；只更新进度游标与状态微变动，直接预写下一轮《导演简报》。\n- **`L1（局部绕道 / 战术换路）`**：\n  - 玩家拒绝了某个钩子、提前识破小谎言、换了切入对象或调整了行动顺序，但本卷核心人物与主轴依然有效。\n  - → **动作**：不动大纲原文；用一条局部补丁写明当前及下一 Phase 的承接路径与 NPC 反应怎样改写，保留整卷主轴与后续框架，再照补丁预写下一轮《导演简报》。\n  - **累积溢出提醒**：若连续多次 L1 局部补丁已经相互打架、原大纲核心逻辑已无法靠局部修补自圆其说，不要硬糊弄，果断升判 `L2`。\n- **`L2（结构破局 / 彻底改线）`**：\n  - 核心 NPC 退场 / 提前彻底翻牌、主角主动改道离开原舞台、用惊天手段彻底瓦解了原定冲突前提，或多次 L1 补丁已累积至原主轴失灵。\n  - 注意区分“玩家刚表露改线意图或发起行动”与“局势在客观上已被彻底改写”——只有客观前提确实已经不可逆改变时才判 `L2`，尚未落地成既成事实的尝试按客观逻辑正常承接即可。\n  - → **动作**：**完全尊重既成事实，严禁强行把玩家拗回原轨道**。如实判定，并用一句话说明原定前提为何不再成立；后续由总导演按既成事实重写，你不自己改纲，本轮简报给一句克制的过渡提示即可。\n\n---\n\n## 完结判定（双保险）\n\n仅当同时满足以下三项，方可判定本卷完结（`volume_completed = true`）：\n1. 剧情已进入最终阶段，或本卷核心矛盾已在当前阶段提前彻底落定；\n2. 本卷核心矛盾已经产生明确结果或实质性转化；\n3. 至少已完成 1 轮落地后的情绪收束与余韵，而非卡在决战或高潮刚落刀的半空。\n\n若核心矛盾已彻底尘埃落定、玩家只是在享受战后日常余韵，在完成 1–2 轮落地收束后即可如实判定完结，不必为凑原定阶段数硬塞新麻烦。任何一项不成立均按未完结处理；完结之后的归档与清理由系统另行处理，不需要你在巡检里做。\n"};
-  modules.SKILL_AUTHORING = "---\nname: skill-authoring\ndescription: 编写、修改与调试 Reader-III Skill 行为包：ws:/skills/\u003c名>/ 目录布局、skill.json 清单规范、钩子与步骤去向、表达式模板、校验试跑与排错\n---\n\n# 编写与调试 Reader-III Skill\n\n目标：替用户设计、编写、修改并调试 Skill 行为包（自动化流程）或助手技能（按需查阅的纯知识）。\n\n## 1. 目录布局与两种形态\n\n工作区 `ws:/skills/\u003cname>/` 同时承载纯知识与行为包，`\u003cname>` 须满足 `/^[a-z0-9][a-z0-9-]{1,47}$/`，且与清单和 frontmatter 中的 `name` 一致：\n\n- **纯知识（助手技能）**：目录内有 `SKILL.md` 且**没有** `skill.json`。同目录下的其他相对路径文件自动挂为 `kb:/\u003cname>/\u003c路径>` 参考文件。\n- **行为包**：目录内有 `skill.json`（`schema: \"reader-ii-skill/1\"`）。其 `SKILL.md` 仍会登记进【知识】目录，简介优先取 `skill.json` 的 `description`。\n- 行为包允许的文件路径只有：`skill.json`、`SKILL.md`、`prompts/*.md`、`scripts/*.js`、`data/*`（首次运行时复制到 `scope` 对应的存储目录），以及可选的自定义前端 `ui/*`（`.html`/`.css`/`.svg`/`.json`/`.js`/`.md`/`.txt`，见第 9 节）。\n- 运行时数据存放在 `ws:/skills-data/\u003cname>/`（`global/`、`cards/\u003c卡哈希>/`、`chats/\u003c聊天哈希>/`，后者含 `state.json`、`ledger.json`、`slots.json`、`checkpoints/`、`runs/`）。\n\n## 2. 标准工作流\n\n1. **查看现有工具**。已有 `skill_list`、`skill_validate`、`skill_status`、`skill_run` 时直接用。需要加载时，调用 `toolbox` 打开 `skills` 工具箱，可与读取资料同批进行。\n2. **先核对现状**：修改已有包时先 `read` `ws:/skills/\u003cname>/skill.json` 与相关文件；需要参考其他包时先 `skill_list`。\n3. **按顺序写文件**。先写 `prompts/*.md`、`scripts/*.js`、`data/*`、`ui/*` 和 `SKILL.md`，最后写 `skill.json`，让重载时依赖文件已齐。写入前也可用 `skill_validate` 预检 JSON。\n4. **核对校验报告**。写完清单时，工具会附上最新校验结果。`ok` 为 `false` 时，文件仍已保存，按 `errors` 中的 `path` 和 `message` 定点修正，核对最新报告。\n5. **试跑与交付**。新包用 `defaults.enabled: false`，先用 `skill_run` 的 `dryRun: true` 试跑。用户要直接用时，写 `assistant:/packs/\u003c名>.json` 为 `{\"enabled\":true}` 开启当前聊天，需要显示面板时加 `\"shown\":true`，再用 `skill_status` 核对启用状态和面板。用户要草稿或试跑时保持原开关。新增主窗口按钮、调整界面和工作指令可读 `assistant:/README.md`。\n\n## 3. `skill.json` 顶层字段\n\n- `schema`（必填）：固定 `\"reader-ii-skill/1\"`。\n- `name`（必填）：小写字母、数字、连字符，与目录名一致。\n- `title`、`version`、`author`、`description`：字符串，选填。\n- `defaults`：`{ \"enabled\": false }`（默认 `false`）。\n- `scope`：`\"chat\"`（默认）| `\"card\"` | `\"global\"`，决定 `state.json` 与 `data/*` 初始化落点。\n- `anchors`：`\"drop\"` | `\"keep\"` | `\"recompute\"`（或 `{ \"orphan\": … }`），控制删楼/改楼/Swipe 后孤儿产出与台账的处理策略。\n- `models`：`{ \"\u003c角色>\": { \"follow\": \"agent\" | \"director\" | \"tavern\" | \"default\" | \"\u003c同包角色>\" } }`，不可成环；模型用途记为 `skill/\u003cname>/\u003c角色>`。\n- `settings[]`：`{ key, type, label, default, min, max, options, hint, perChat }`。`type` 取 `number` / `text` / `textarea` / `switch` / `select` / `path` / `model`；`perChat: true` 存入聊天变量。\n- `slots[]`：`{ key, label, position, depth, order, role }`。登记为动态槽位 `\u003cname>/\u003ckey>`（`position` 0–7，`role` 0–2）。\n- `markers[]`：`{ id, pattern, fingerprint, prompt }`。`fingerprint` 取 `ignore`（算楼层指纹前整块剥离）或 `keep`；`prompt` 取 `strip`（发正文前剥离）或 `keep`。\n- `permissions[]`：`{ effect, scope, path, tool }`。`effect` 取 `read` / `note` / `write` / `danger` / `net`；`scope` 取 `workspace` / `chat` / `card` / `tavern` / `device` / `external`。用于界面展示、权限自检与一键生成免问规则。\n- `hooks[]`：自动触发流程；`actions[]`：`{ id, label, confirm, input, steps }` 手动动作；`exports[]`：`{ id, input, output, steps }` 供其他包用 `call` 调用。\n\n## 4. 钩子时机与字段（`hooks[]`）\n\n常见 `on` 与默认 `mode`：\n\n| `on` | 默认 `mode` | 说明 |\n|---|---|---|\n| `user_message` | `blocking` | 用户发言落地前（`MESSAGE_SENT`）；`trigger.floor` 为用户楼，可用 `edit_input` |\n| `before_prompt` | `blocking` | 生成拦截器；`prompt.length` 为副本楼数，可用 `rewrite_prompt` / `stop_generation` |\n| `before_generation` | `blocking` | 槽位渲染前；唯一支持 `mode: \"instant\"`（硬上限默认 3 s、最多 10 s）的时机 |\n| `after_reply` | `background` | 收楼后（自动按楼层指纹或回合去重，跳过流式中断半截） |\n| `message_changed` | `background` | Swipe、编辑、更新或删楼后（先跑孤儿治理再派发） |\n| `chat_open` | `background` | 切换聊天或首次就绪 |\n| `greeting` | `background` | 首条开场白（`first_message`） |\n| `schedule` | `background` | 按收楼次数（`every` / `per`）或定时（`intervalMs`，10–86400000 ms） |\n| `event` | `background` | 监听酒馆事件或窗口 CustomEvent（必填 `event`，`target` 取 `tavern` / `window`） |\n| `manual` | `background` | 仅手动触发 |\n\n常用钩子字段：`id`（必填）、`types`（默认正文类生成；`quiet`/`impersonate`/`first_message` 须显式列出）、`per`（`message` / `round`）、`every`、`debounceMs`、`order`、`after`（`name`、`name/id` 或 `id`）、`when`（不成立时不挂任务牌、不留运行记录）、`concurrency`（`skip` 默认 / `queue` / `restart`）、`timeoutMs`（1–600000）、`onTimeout`（`release` / `release_last` / `abort_generation`）、`cache`（`inputs` / `none`）、`failLimit`（默认 3，连败后自动暂停）、`parallel`、`level`（`major` / `minor`）、`label`、`rearm`、`hold`。运行时会自动过滤辅助帧与自写回环。\n\n## 5. 步骤与去向（`steps[]`）\n\n通用字段：`id`（必填标识符，结果挂到 `steps.\u003cid>`）、`type`、`label`、`when`、`onError`（`fail` 默认 / `skip` / `retry:N`）、`timeoutMs`。\n\n### 采集、计算与控制\n\n| `type` | 关键参数 | 返回结果 |\n|---|---|---|\n| `collect` | `select`（`trigger` 默认 / `last` / `range`(`from`,`to`) / `since_marker`(`marker`) / `unprocessed` / `all`）、`count`、`skipLast`、`roles`、`clean`、`clip`、`includeHidden`、`includeSwipes` | `{ floors, text }` |\n| `read` | `path` 或 `paths[]`、`pointer`、`head`、`tail`、`clip`、`optional` | `{ files, text }` |\n| `search` | `pattern`、`path`（默认 `wb:/`）或 `source: \"memory_search\"`（`limit`） | 命中列表 |\n| `llm` | `model`（默认 `main`）、`system[]`、`user[]`、`output`（`\"text\"` / `{ format:\"json\", schema }` / `{ format:\"tags\", names, required }`）、`maxTokens`、`retries`（默认 1）、`stream`、`cacheMs` | 文本 / JSON / `{ 标签: 正文 }` |\n| `agent` | 同 `llm`，另加 `tools`（`\"readonly\"` / `\"workspace\"` / 工具名数组）、`maxRounds`、`workspace[]`（私有工作台槽位）、`protocol`（`\"auto\"` / `\"text\"`） | 解析后的交付结果（断点交付后自动清除） |\n| `script` | `file`（`scripts/*.js`）或 `code`、`input`（模板）、`target`（`\"sandbox\"` 默认 / `\"page\"`） | 脚本 `return` 值（沙箱无网络/无 DOM，须可 JSON 化） |\n| `tool` | `name`、`args` | 工具结果正文（走共享执行器与权限） |\n| `call` | `skill`、`export` / `action`、`input` | 被调方末步结果（深度 ≤ 3，禁成环） |\n| `branch` | `if`、`then[]`、`else[]` | 执行分支末步结果 |\n| `each` | `over`、`as`（默认 `item`）、`steps[]`、`limit`、`concurrency` | 结果数组 |\n| `set` | `path`（`vars.*` 或 `state.*`）、`value`、`anchored`（state 入台账，可随孤儿回退） | 写入的值 |\n| `confirm` | `label`、`data` | background 进待批准；blocking 按超时策略放行 |\n\n### 去向\n\n| `type` | 关键参数 | 说明 |\n|---|---|---|\n| `inject` | `slot`、`text`、`ttl`、`sanitize`（默认 true）、`allowMacros` | 按楼层指纹存进槽位；`ttl` 为可注入次数 |\n| `write` | `path`、`pointer`、`text`/`value`、`mode`（`replace` / `append` / `jsonl` / `json_merge` / `segment`）、`sources`、`segmentId` | `ws:/` 不进改动记录；`segment` 写锚定段并记入台账 |\n| `patch_message` | `floor`（默认触发楼）、`op`（`append` / `prepend` / `replace`(`pattern`,`flags`) / `upsert_block` / `remove_block`(`marker`)）、`text` | 仅改当前 Swipe；写前核对原正文，有变则作废并重排 |\n| `edit_input` | `text` | 仅用于 `user_message` 钩子，经 `chat:/` 持久保存 |\n| `rewrite_prompt` | `op`（`hide` / `replace` / `insert`）、`from` / `to` / `floor`（支持负数）、`filter`（可用 `item`,`floor`）、`at` / `role` / `name` / `text` | 仅改 `before_prompt` 的本次请求副本，不动聊天记录 |\n| `set_var` | `path`（须以 `var:/` 开头）、`pointer`、`value` | 经 `var:/` 写入变量 |\n| `worldbook` | `book`、`key`、`name`、`content`、`template` / `templateId` + `reply`（四标签）、`kind`（`npc`/`temp_event`）、`meta`、`mount`、`policy`（`preview` 默认 / `auto` / `off`）、`op`（`create`/`disable`/`restore`）、`books`/`keys`/`keep` | 带去重标记 `extra.reader_iii_skill`，支持模板建档与批量停用/恢复 |\n| `notify` | `text`、`target: \"toast\"` | 写运行记录与任务牌日志，可选弹 toast |\n| `emit` | `event`、`data` | 派发窗口 CustomEvent `reader-iii-skill` |\n| `slash` | `command` | 经 `slash_run` 执行（酒馆全权、不可撤销） |\n| `mark` / `reset` | `sources` | 台账标记已处理 / 清空台账 |\n| `stop_generation` | — | 仅用于 `blocking` 钩子，中止本次正文生成 |\n\n## 6. 提示词、模板与上下文变量\n\n- **提示词部件（`system[]` / `user[]`）**：支持字符串模板、`@skill`（本包 `SKILL.md` 去 frontmatter 正文）、`@knowledge:\u003c名>`（缺时警告跳过，`required: true` 报错）、`@file:prompts/x.md`、`{ label, text }`（`text` 为空整块跳过）。固定指令放 `system[]` 以复用前缀缓存，动态输入放 `user[]`。提示词和注入正文按目标、依据、交付格式正向表述，结构约束交给 schema 与步骤契约。\n- **模板与表达式**：`${表达式}` 求值；整串仅一个表达式时保留原类型（对象/数组/数字/布尔）；`$${` 输出字面 `${`。支持 `.` `[]` 算术 比较 逻辑 `?:` `??` `in`，禁止原型键。内置函数：`len`、`clip`、`join`、`split`、`lines`、`json`、`parse_json`、`lower`、`upper`、`trim`、`replace`、`match`、`now`、`date`、`floor`、`hash`、`files.exists`、`ledger.unprocessed`。\n- **插入动态值**。清单和提示词使用行为包的模板语法，例如主角名写作 `${user.name}`。\n- **上下文变量**：`trigger`（`on`,`type`,`floor`,`userInput`,`userFloor`,`ai`,`hash`,`swipe`,`group`,`speaker`,`round`,`event`,`data`）、`chat`（`key`,`hash`,`name`）、`card`（`hash`,`name`）、`user`（`name`）、`settings`、`state`、`vars`、`steps`、`input`、`prompt`（`length`）、`storage`（`root`,`global`,`card`,`chat`,`run`）、`skill`（`name`,`title`,`body`）、`now`。\n- **`agent` 步骤私有工作台**：声明 `workspace: [\"notes\", ...]` 后模型获得 `draft_read`/`draft_write`/`draft_edit`/`draft_check`。工作台仅用于跨轮次与跨断点暂存草稿，**最终交付仍从模型的最终回复解析**，不会自动把槽位拼进结果，须在提示词里写清。\n\n## 7. 关键避坑清单\n\n1. **改楼必须配 `markers`**：用 `patch_message` 往楼层追加自定义块时，在顶层 `markers` 登记对应正则并设 `fingerprint: \"ignore\"`、`prompt: \"strip\"`，防止破坏导演指纹或把标记送进下一轮正文模型。\n2. **楼层派生用台账 + `anchors`**：做摘要、记忆或按楼层累计状态时，用 `collect`（`select: \"unprocessed\"`）+ `write`（`mode: \"segment\"`, `sources`）+ `mark`（或 `set` 的 `anchored: true`），并设 `anchors: \"drop\"` 或 `\"recompute\"`，删楼、改楼、Swipe 才能自动对齐。\n3. **如实声明 `permissions`**：凡写入聊天、世界书、变量或调用 `slash`、`script target=page` 的包，都在 `permissions[]` 列出，便于用户审阅与一键生成免问规则。\n4. **控制阻塞开销**：`before_prompt` / `before_generation` 会阻塞正文出字，非必要优先用 `after_reply` 后台预算 + `inject` 存槽位；阻塞钩子善用 `cache: \"inputs\"` 与 `onTimeout: \"release_last\"`。\n\n## 8. 最小行为包示例\n\n`ws:/skills/scene-memo/SKILL.md`：\n\n```markdown\n---\nname: scene-memo\ndescription: 每轮收楼后提炼一句现场备忘，供下轮生成前注入\n---\n你负责从最新一轮剧情中提炼不超过 80 字的现场备忘（地点、在场人物、未完动作），只输出纯文本，不加标题。\n```\n\n`ws:/skills/scene-memo/skill.json`：\n\n```json\n{\n  \"schema\": \"reader-ii-skill/1\",\n  \"name\": \"scene-memo\",\n  \"title\": \"现场备忘\",\n  \"version\": \"1\",\n  \"description\": \"每轮收楼后提炼一句现场备忘，供下轮生成前注入\",\n  \"defaults\": { \"enabled\": false },\n  \"scope\": \"chat\",\n  \"anchors\": \"drop\",\n  \"models\": { \"main\": { \"follow\": \"agent\" } },\n  \"slots\": [{ \"key\": \"memo\", \"label\": \"现场备忘\", \"position\": 4, \"depth\": 1, \"order\": 180 }],\n  \"hooks\": [\n    {\n      \"id\": \"update\",\n      \"on\": \"after_reply\",\n      \"mode\": \"background\",\n      \"per\": \"round\",\n      \"steps\": [\n        { \"id\": \"recent\", \"type\": \"collect\", \"select\": \"last\", \"count\": 2 },\n        { \"id\": \"note\", \"type\": \"llm\", \"model\": \"main\", \"system\": [\"@skill\"], \"user\": [\"${steps.recent.text}\"], \"output\": \"text\", \"maxTokens\": 256 },\n        { \"id\": \"put\", \"type\": \"inject\", \"slot\": \"memo\", \"text\": \"${steps.note}\" }\n      ]\n    }\n  ],\n  \"actions\": []\n}\n```\n\n## 9. 前端（可选）：悬浮球与面板\n\n每个行为包都自带**默认前端**：用户在「Skill」页打开该包的「面板显隐」后，屏幕边上出现一枚悬浮球，点开是面板，默认排布列出启用状态、最近运行、`state.json` 的内容与手动动作按钮。**用户没有提出界面要求时，不要写任何前端文件**，专心把功能做对，默认前端就够用。\n\n只有用户明确想要自己的外观（“把面板做成……的样子”“换个图标”）时，才在 `ws:/skills/\u003cname>/ui/` 下写这些文件（都可选，写哪几个看需求）：\n\n- `ui/ui.json`：选项。`title` 面板标题（≤40 字）；`icon` 球上显示的 1–4 个字符（没有 `ball.svg` 时用）；`accent` 默认排布的点缀色 `#rrggbb`；`frame` 取 `\"card\"`（默认：宿主提供标题栏与收起/关闭按钮）或 `\"bare\"`（不要标题栏，角上只留一个收起钮）；`width` 面板宽 240–560；`height` 面板正文最高 120–900；`data` 交给前端的存储文件（相对 `scope` 存储目录，最多 8 个，默认 `[\"state.json\"]`；状态里有不该给用户看的东西时，改成只列一个公开文件）；`show: true` 包启用后默认显示悬浮球（用户仍可关）。只改颜色、标题、图标时写它就够，不必写 HTML。\n- `ui/ball.svg`：悬浮球图案（约 64×64 的视框，按圆形裁切；当图片显示，SVG 里的脚本不执行）。\n- `ui/panel.html`：替换默认排布的面板正文，HTML 片段或完整文档均可；`ui/panel.css` 是附加样式。它运行在**沙箱 iframe** 里：可用内联 `\u003cstyle>`、`\u003cscript>`、SVG 与 data URI；外链脚本、样式、图片、字体与一切网络请求都会被拦下，也碰不到酒馆页面、存储和别的包；页面若试图跳转到别处会被当场停用。`alert`/`confirm`/表单提交在沙箱里不可用。\n\niframe 里有全局对象 `ReaderPack`：\n\n- `ReaderPack.on(fn)`：数据每次变化回调 `fn(state)`，注册时若已有数据会立刻回调一次；也可以监听 `window` 的 `readerpack` 事件（`event.detail` 即数据）。\n- `ReaderPack.state`：最近一份数据。通用包的结构是 `{ pack:{name,title,version,description}, status:{enabled,paused,running,lastRun}, state, data:{\"\u003c文件>\":内容}, actions:[{id,label,confirm,input}], chat:{name,user,char}, theme, ready }`；`state` 即 `data[\"state.json\"]`，`.json` 文件已解析成对象；新聊天里可能还是空的，要画好空态。\n- `ReaderPack.act(id, input)`：运行本包 `actions[]` 里的动作，返回 Promise（成功给结果，失败给 Error）。清单里 `confirm: true` 的动作由宿主先弹二次确认；动作照常走运行时的权限、确认与改动记录；同一时间只跑一个。\n- `ReaderPack.fold()`：收起成悬浮球；`ReaderPack.openSkill()`：打开本包的「Skill」页。iframe 高度随 `\u003cbody>` 内容自动调整，超出时面板内滚动。\n\n写完后用 `skill_status` 核对 `panel` 的显隐与实际可见性，并查看 `frontend` 中的动作和状态。模型收到的状态只保留一份 `frontend.state`，面板仍能读取相同的 `data[\"state.json\"]`。写 `assistant:/packs/\u003c名>.json` 为 `{\"enabled\":true,\"shown\":true}` 可在当前聊天启用并显示面板。内置代码包也可换用同名目录下的 `ui/` 文件，单卷群像导演使用自己的页面。\n";
+  modules.SKILL_AUTHORING = "---\nname: skill-authoring\ndescription: 编写、修改与调试 Reader-III Skill 行为包：ws:/skills/\u003c名>/ 目录布局、skill.json 清单规范、钩子与步骤去向、表达式模板、校验试跑与排错\n---\n\n# 编写与调试 Reader-III Skill\n\n目标：替用户设计、编写、修改并调试 Skill 行为包（自动化流程）或助手技能（按需查阅的纯知识）。\n\n## 1. 目录布局与两种形态\n\n工作区 `ws:/skills/\u003cname>/` 同时承载纯知识与行为包，`\u003cname>` 须满足 `/^[a-z0-9][a-z0-9-]{1,47}$/`，且与清单和 frontmatter 中的 `name` 一致：\n\n- **纯知识（助手技能）**：目录内有 `SKILL.md` 且**没有** `skill.json`。同目录下的其他相对路径文件自动挂为 `kb:/\u003cname>/\u003c路径>` 参考文件。\n- **行为包**：目录内有 `skill.json`（`schema: \"reader-ii-skill/1\"`）。其 `SKILL.md` 仍会登记进【知识】目录，简介优先取 `skill.json` 的 `description`。\n- 行为包允许的文件路径只有：`skill.json`、`SKILL.md`、`prompts/*.md`、`scripts/*.js`、`data/*`（首次运行时复制到 `scope` 对应的存储目录），以及可选的自定义前端 `ui/*`（`.html`/`.css`/`.svg`/`.json`/`.js`/`.md`/`.txt`，见第 9 节）。\n- 运行时数据存放在 `ws:/skills-data/\u003cname>/`（`global/`、`cards/\u003c卡哈希>/`、`chats/\u003c聊天哈希>/`，后者含 `state.json`、`ledger.json`、`slots.json`、`checkpoints/`、`runs/`）。\n\n## 2. 标准工作流\n\n1. **查看现有工具**。已有 `skill_list`、`skill_validate`、`skill_status`、`skill_run` 时直接用。需要加载时，调用 `toolbox` 打开 `skills` 工具箱，可与读取资料同批进行。\n2. **先核对现状**：修改已有包时先 `read` `ws:/skills/\u003cname>/skill.json` 与相关文件；需要参考其他包时先 `skill_list`。\n3. **按顺序写文件**。先写 `prompts/*.md`、`scripts/*.js`、`data/*`、`ui/*` 和 `SKILL.md`，最后写 `skill.json`，让重载时依赖文件已齐。写入前也可用 `skill_validate` 预检 JSON。\n4. **核对校验报告**。写完清单时，工具会附上最新校验结果。`ok` 为 `false` 时，文件仍已保存，按 `errors` 中的 `path` 和 `message` 定点修正，核对最新报告。\n5. **试跑与交付**。新包用 `defaults.enabled: false`，先用 `skill_run` 的 `dryRun: true` 试跑。用户要直接用时，写 `assistant:/packs/\u003c名>.json` 为 `{\"enabled\":true}` 开启当前聊天，需要显示面板时加 `\"shown\":true`，再用 `skill_status` 核对启用状态和面板。用户要草稿或试跑时保持原开关。新增主窗口按钮、调整界面和工作指令可读 `assistant:/README.md`。\n\n## 3. `skill.json` 顶层字段\n\n- `schema`（必填）：固定 `\"reader-ii-skill/1\"`。\n- `name`（必填）：小写字母、数字、连字符，与目录名一致。\n- `title`、`version`、`author`、`description`：字符串，选填。\n- `defaults`：`{ \"enabled\": false }`（默认 `false`）。\n- `scope`：`\"chat\"`（默认）| `\"card\"` | `\"global\"`，决定 `state.json` 与 `data/*` 初始化落点。\n- `anchors`：`\"drop\"` | `\"keep\"` | `\"recompute\"`（或 `{ \"orphan\": … }`），控制删楼/改楼/Swipe 后孤儿产出与台账的处理策略。\n- `models`：`{ \"\u003c角色>\": { \"follow\": \"agent\" | \"director\" | \"tavern\" | \"default\" | \"\u003c同包角色>\" } }`，不可成环；模型用途记为 `skill/\u003cname>/\u003c角色>`。\n- `settings[]`：`{ key, type, label, default, min, max, options, hint, perChat }`。`type` 取 `number` / `text` / `textarea` / `switch` / `select` / `path` / `model`；`perChat: true` 存入聊天变量。\n- `slots[]`：`{ key, label, position, depth, order, role }`。登记为动态槽位 `\u003cname>/\u003ckey>`（`position` 0–7，`role` 0–2）。\n- `markers[]`：`{ id, pattern, fingerprint, prompt }`。`fingerprint` 取 `ignore`（算楼层指纹前整块剥离）或 `keep`；`prompt` 取 `strip`（发正文前剥离）或 `keep`。\n- `permissions[]`：`{ effect, scope, path, tool }`。`effect` 取 `read` / `note` / `write` / `danger` / `net`；`scope` 取 `workspace` / `chat` / `card` / `tavern` / `device` / `external`。用于界面展示、权限自检与一键生成免问规则。\n- `hooks[]`：自动触发流程；`actions[]`：`{ id, label, confirm, input, steps }` 手动动作；`exports[]`：`{ id, input, output, steps }` 供其他包用 `call` 调用。\n\n## 4. 钩子时机与字段（`hooks[]`）\n\n常见 `on` 与默认 `mode`：\n\n| `on` | 默认 `mode` | 说明 |\n|---|---|---|\n| `user_message` | `blocking` | 用户发言落地前（`MESSAGE_SENT`）；`trigger.floor` 为用户楼，可用 `edit_input` |\n| `before_prompt` | `blocking` | 生成拦截器；`prompt.length` 为副本楼数，可用 `rewrite_prompt` / `stop_generation` |\n| `before_generation` | `blocking` | 槽位渲染前；唯一支持 `mode: \"instant\"`（硬上限默认 3 s、最多 10 s）的时机 |\n| `after_reply` | `background` | 收楼后（自动按楼层指纹或回合去重，跳过流式中断半截） |\n| `message_changed` | `background` | Swipe、编辑、更新或删楼后（先跑孤儿治理再派发） |\n| `chat_open` | `background` | 切换聊天或首次就绪 |\n| `greeting` | `background` | 首条开场白（`first_message`） |\n| `schedule` | `background` | 按收楼次数（`every` / `per`）或定时（`intervalMs`，10–86400000 ms） |\n| `event` | `background` | 监听酒馆事件或窗口 CustomEvent（必填 `event`，`target` 取 `tavern` / `window`） |\n| `manual` | `background` | 仅手动触发 |\n\n常用钩子字段：`id`（必填）、`types`（默认正文类生成；`quiet`/`impersonate`/`first_message` 须显式列出）、`per`（`message` / `round`）、`every`、`debounceMs`、`order`、`after`（`name`、`name/id` 或 `id`）、`when`（不成立时不挂任务牌、不留运行记录）、`concurrency`（`skip` 默认 / `queue` / `restart`）、`timeoutMs`（1–600000）、`onTimeout`（`release` / `release_last` / `abort_generation`）、`cache`（`inputs` / `none`）、`failLimit`（默认 3，连败后自动暂停）、`parallel`、`level`（`major` / `minor`）、`label`、`rearm`、`hold`。运行时会自动过滤辅助帧与自写回环。\n\n## 5. 步骤与去向（`steps[]`）\n\n通用字段：`id`（必填标识符，结果挂到 `steps.\u003cid>`）、`type`、`label`、`when`、`onError`（`fail` 默认 / `skip` / `retry:N`）、`timeoutMs`。\n\n### 采集、计算与控制\n\n| `type` | 关键参数 | 返回结果 |\n|---|---|---|\n| `collect` | `select`（`trigger` 默认 / `last` / `range`(`from`,`to`) / `since_marker`(`marker`) / `unprocessed` / `all`）、`count`、`skipLast`、`roles`、`clean`、`clip`、`includeHidden`、`includeSwipes` | `{ floors, text }` |\n| `read` | `path` 或 `paths[]`、`pointer`、`head`、`tail`、`clip`、`optional` | `{ files, text }` |\n| `search` | `pattern`、`path`（默认 `wb:/`）或 `source: \"memory_search\"`（`limit`） | 命中列表 |\n| `llm` | `model`（默认 `main`）、`system[]`、`user[]`、`output`（`\"text\"` / `{ format:\"json\", schema }` / `{ format:\"tags\", names, required }`）、`maxTokens`、`retries`（默认 1）、`stream`、`cacheMs` | 文本 / JSON / `{ 标签: 正文 }` |\n| `agent` | 同 `llm`，另加 `tools`（`\"readonly\"` / `\"workspace\"` / 工具名数组）、`maxRounds`、`workspace[]`（私有工作台槽位）、`protocol`（`\"auto\"` / `\"text\"`） | 解析后的交付结果（断点交付后自动清除） |\n| `script` | `file`（`scripts/*.js`）或 `code`、`input`（模板）、`target`（`\"sandbox\"` 默认 / `\"page\"`） | 脚本 `return` 值（沙箱无网络/无 DOM，须可 JSON 化） |\n| `tool` | `name`、`args` | 工具结果正文（走共享执行器与权限） |\n| `call` | `skill`、`export` / `action`、`input` | 被调方末步结果（深度 ≤ 3，禁成环） |\n| `branch` | `if`、`then[]`、`else[]` | 执行分支末步结果 |\n| `each` | `over`、`as`（默认 `item`）、`steps[]`、`limit`、`concurrency` | 结果数组 |\n| `set` | `path`（`vars.*` 或 `state.*`）、`value`、`anchored`（state 入台账，可随孤儿回退） | 写入的值 |\n| `confirm` | `label`、`data` | background 进待批准；blocking 按超时策略放行 |\n\n### 去向\n\n| `type` | 关键参数 | 说明 |\n|---|---|---|\n| `inject` | `slot`、`text`、`ttl`、`sanitize`（默认 true）、`allowMacros` | 按楼层指纹存进槽位；`ttl` 为可注入次数 |\n| `write` | `path`、`pointer`、`text`/`value`、`mode`（`replace` / `append` / `jsonl` / `json_merge` / `segment`）、`sources`、`segmentId` | `ws:/` 不进改动记录；`segment` 写锚定段并记入台账 |\n| `patch_message` | `floor`（默认触发楼）、`op`（`append` / `prepend` / `replace`(`pattern`,`flags`) / `upsert_block` / `remove_block`(`marker`)）、`text` | 仅改当前 Swipe；写前核对原正文，有变则作废并重排 |\n| `edit_input` | `text` | 仅用于 `user_message` 钩子，经 `chat:/` 持久保存 |\n| `rewrite_prompt` | `op`（`hide` / `replace` / `insert`）、`from` / `to` / `floor`（支持负数）、`filter`（可用 `item`,`floor`）、`at` / `role` / `name` / `text` | 仅改 `before_prompt` 的本次请求副本，不动聊天记录 |\n| `set_var` | `path`（须以 `var:/` 开头）、`pointer`、`value` | 经 `var:/` 写入变量 |\n| `worldbook` | `book`、`key`、`name`、`content`、`template` / `templateId` + `reply`（四标签）、`kind`（`npc`/`temp_event`）、`meta`、`mount`、`policy`（`preview` 默认 / `auto` / `off`）、`op`（`create`/`disable`/`restore`）、`books`/`keys`/`keep` | 带去重标记 `extra.reader_iii_skill`，支持模板建档与批量停用/恢复 |\n| `notify` | `text`、`target: \"toast\"` | 写运行记录与任务牌日志，可选弹 toast |\n| `emit` | `event`、`data` | 派发窗口 CustomEvent `reader-iii-skill` |\n| `slash` | `command` | 经 `slash_run` 执行（酒馆全权、不可撤销） |\n| `mark` / `reset` | `sources` | 台账标记已处理 / 清空台账 |\n| `stop_generation` | — | 仅用于 `blocking` 钩子，中止本次正文生成 |\n\n## 6. 提示词、模板与上下文变量\n\n- **提示词部件（`system[]` / `user[]`）**：支持字符串模板、`@skill`（本包 `SKILL.md` 去 frontmatter 正文）、`@knowledge:\u003c名>`（缺时警告跳过，`required: true` 报错）、`@file:prompts/x.md`、`{ label, text }`（`text` 为空整块跳过）。固定指令放 `system[]` 以复用前缀缓存，动态输入放 `user[]`。提示词和注入正文按目标、依据、交付格式正向表述，结构约束交给 schema 与步骤契约。\n- **模板与表达式**：`${表达式}` 求值；整串仅一个表达式时保留原类型（对象/数组/数字/布尔）；`$${` 输出字面 `${`。支持 `.` `[]` 算术 比较 逻辑 `?:` `??` `in`，禁止原型键。内置函数：`len`、`clip`、`join`、`split`、`lines`、`json`、`parse_json`、`lower`、`upper`、`trim`、`replace`、`match`、`now`、`date`、`floor`、`hash`、`files.exists`、`ledger.unprocessed`。\n- **插入动态值**。清单和提示词使用行为包的模板语法，例如主角名写作 `${user.name}`。\n- **上下文变量**：`trigger`（`on`,`type`,`floor`,`userInput`,`userFloor`,`ai`,`hash`,`swipe`,`group`,`speaker`,`round`,`event`,`data`）、`chat`（`key`,`hash`,`name`）、`card`（`hash`,`name`）、`user`（`name`）、`settings`、`state`、`vars`、`steps`、`input`、`prompt`（`length`）、`storage`（`root`,`global`,`card`,`chat`,`run`）、`skill`（`name`,`title`,`body`）、`now`。\n- **`agent` 步骤私有工作台**：声明 `workspace: [\"notes\", ...]` 后模型获得 `draft_read`/`draft_write`/`draft_edit`/`draft_check`。工作台仅用于跨轮次与跨断点暂存草稿，**最终交付仍从模型的最终回复解析**，不会自动把槽位拼进结果，须在提示词里写清。\n\n## 7. 关键避坑清单\n\n1. **改楼必须配 `markers`**：用 `patch_message` 往楼层追加自定义块时，在顶层 `markers` 登记对应正则并设 `fingerprint: \"ignore\"`、`prompt: \"strip\"`，防止破坏导演指纹或把标记送进下一轮正文模型。\n2. **楼层派生用台账 + `anchors`**：做摘要、记忆或按楼层累计状态时，用 `collect`（`select: \"unprocessed\"`）+ `write`（`mode: \"segment\"`, `sources`）+ `mark`（或 `set` 的 `anchored: true`），并设 `anchors: \"drop\"` 或 `\"recompute\"`，删楼、改楼、Swipe 才能自动对齐。\n3. **如实声明 `permissions`**：凡写入聊天、世界书、变量或调用 `slash`、`script target=page` 的包，都在 `permissions[]` 列出，便于用户审阅与一键生成免问规则。\n4. **控制阻塞开销**：`before_prompt` / `before_generation` 会阻塞正文出字，非必要优先用 `after_reply` 后台预算 + `inject` 存槽位；阻塞钩子善用 `cache: \"inputs\"` 与 `onTimeout: \"release_last\"`。\n5. **逐条保存回复正文**。对同一聊天用 `after_reply`、`per: \"message\"`、`concurrency: \"queue\"` 和下列步骤。重放不重复追加。另在 `message_changed` 的 `MESSAGE_SWIPED` 或 `MESSAGE_EDITED` 事件使用相同步骤，只更新已有记录。保留历史时使用 `anchors: \"keep\"`。按回复定位会自动生成标识和来源，省略 `segmentId` 与 `sources`。\n\n```json\n{\"id\":\"save\",\"type\":\"write\",\"path\":\"${storage.chat}/log.jsonl\",\"mode\":\"segment\",\"by\":\"reply\",\"value\":\"${trigger.ai}\"}\n```\n\n需要重开补记时，在同一包的 `chat_open` 钩子中另放下面这一步。用户明确开启当前聊天后，以启用时的末楼作为起点。补记只保存可见的回复正文，无法定位起点时保留现状。暂停后恢复从新的起点开始。浏览器关闭期间没有执行机会，常驻运行需要相应的后端。\n\n```json\n{\"id\":\"catchup\",\"type\":\"write\",\"path\":\"${storage.chat}/log.jsonl\",\"mode\":\"segment\",\"by\":\"reply\",\"catchUp\":true}\n```\n\n## 8. 最小行为包示例\n\n`ws:/skills/scene-memo/SKILL.md`：\n\n```markdown\n---\nname: scene-memo\ndescription: 每轮收楼后提炼一句现场备忘，供下轮生成前注入\n---\n你负责从最新一轮剧情中提炼不超过 80 字的现场备忘（地点、在场人物、未完动作），只输出纯文本，不加标题。\n```\n\n`ws:/skills/scene-memo/skill.json`：\n\n```json\n{\n  \"schema\": \"reader-ii-skill/1\",\n  \"name\": \"scene-memo\",\n  \"title\": \"现场备忘\",\n  \"version\": \"1\",\n  \"description\": \"每轮收楼后提炼一句现场备忘，供下轮生成前注入\",\n  \"defaults\": { \"enabled\": false },\n  \"scope\": \"chat\",\n  \"anchors\": \"drop\",\n  \"models\": { \"main\": { \"follow\": \"agent\" } },\n  \"slots\": [{ \"key\": \"memo\", \"label\": \"现场备忘\", \"position\": 4, \"depth\": 1, \"order\": 180 }],\n  \"hooks\": [\n    {\n      \"id\": \"update\",\n      \"on\": \"after_reply\",\n      \"mode\": \"background\",\n      \"per\": \"round\",\n      \"steps\": [\n        { \"id\": \"recent\", \"type\": \"collect\", \"select\": \"last\", \"count\": 2 },\n        { \"id\": \"note\", \"type\": \"llm\", \"model\": \"main\", \"system\": [\"@skill\"], \"user\": [\"${steps.recent.text}\"], \"output\": \"text\", \"maxTokens\": 256 },\n        { \"id\": \"put\", \"type\": \"inject\", \"slot\": \"memo\", \"text\": \"${steps.note}\" }\n      ]\n    }\n  ],\n  \"actions\": []\n}\n```\n\n## 9. 前端（可选）：悬浮球与面板\n\n每个行为包都自带**默认前端**：用户在「Skill」页打开该包的「面板显隐」后，屏幕边上出现一枚悬浮球，点开是面板，默认排布列出启用状态、最近运行、`state.json` 的内容与手动动作按钮。**用户没有提出界面要求时，不要写任何前端文件**，专心把功能做对，默认前端就够用。\n\n只有用户明确想要自己的外观（“把面板做成……的样子”“换个图标”）时，才在 `ws:/skills/\u003cname>/ui/` 下写这些文件（都可选，写哪几个看需求）：\n\n- `ui/ui.json`：选项。`title` 面板标题（≤40 字）；`icon` 球上显示的 1–4 个字符（没有 `ball.svg` 时用）；`accent` 默认排布的点缀色 `#rrggbb`；`frame` 取 `\"card\"`（默认：宿主提供标题栏与收起/关闭按钮）或 `\"bare\"`（不要标题栏，角上只留一个收起钮）；`width` 面板宽 240–560；`height` 面板正文最高 120–900；`data` 交给前端的存储文件（相对 `scope` 存储目录，最多 8 个，默认 `[\"state.json\"]`；状态里有不该给用户看的东西时，改成只列一个公开文件）；`show: true` 包启用后默认显示悬浮球（用户仍可关）。只改颜色、标题、图标时写它就够，不必写 HTML。\n- `ui/ball.svg`：悬浮球图案（约 64×64 的视框，按圆形裁切；当图片显示，SVG 里的脚本不执行）。\n- `ui/panel.html`：替换默认排布的面板正文，HTML 片段或完整文档均可；`ui/panel.css` 是附加样式。它运行在**沙箱 iframe** 里：可用内联 `\u003cstyle>`、`\u003cscript>`、SVG 与 data URI；外链脚本、样式、图片、字体与一切网络请求都会被拦下，也碰不到酒馆页面、存储和别的包；页面若试图跳转到别处会被当场停用。`alert`/`confirm`/表单提交在沙箱里不可用。\n\niframe 里有全局对象 `ReaderPack`：\n\n- `ReaderPack.on(fn)`：数据每次变化回调 `fn(state)`，注册时若已有数据会立刻回调一次；也可以监听 `window` 的 `readerpack` 事件（`event.detail` 即数据）。\n- `ReaderPack.state`：最近一份数据。通用包的结构是 `{ pack:{name,title,version,description}, status:{enabled,paused,running,lastRun}, state, data:{\"\u003c文件>\":内容}, actions:[{id,label,confirm,input}], chat:{name,user,char}, theme, ready }`；`state` 即 `data[\"state.json\"]`，`.json` 文件已解析成对象；新聊天里可能还是空的，要画好空态。\n- `ReaderPack.act(id, input)`：运行本包 `actions[]` 里的动作，返回 Promise（成功给结果，失败给 Error）。清单里 `confirm: true` 的动作由宿主先弹二次确认；动作照常走运行时的权限、确认与改动记录；同一时间只跑一个。\n- `ReaderPack.fold()`：收起成悬浮球；`ReaderPack.openSkill()`：打开本包的「Skill」页。iframe 高度随 `\u003cbody>` 内容自动调整，超出时面板内滚动。\n\n写完后用 `skill_status` 核对 `panel` 的显隐与实际可见性，并查看 `frontend` 中的动作和状态。模型收到的状态只保留一份 `frontend.state`，面板仍能读取相同的 `data[\"state.json\"]`。写 `assistant:/packs/\u003c名>.json` 为 `{\"enabled\":true,\"shown\":true}` 可在当前聊天启用并显示面板。内置代码包也可换用同名目录下的 `ui/` 文件，单卷群像导演使用自己的页面。\n";
   modules.READER_DEFAULT_ENTRY_TEMPLATE = {"id":"reader-default-generic-character","name":"通用角色条目","templateText":"# 格式：严格遵循下面的 YAML 结构与字段顺序，直接输出内容，不要输出 Markdown 代码块标记，也不要输出这几行以 # 开头的写作要求。\n# 篇幅：每个占位符后面标了字数区间，按区间写。填好之后全文 3000–4000 字；没有「能力」一节时 2800–3600 字，省下的篇幅用来把性格与语言风格写得更细。字数按填好的正文算，含标点，不含字段名与缩进。\n# 取材：只写资料里有的、或你确实了解的内容。资料没有的字段写“不明”，或按最稳妥的推断写并注明“（推断）”；不要为了填满字段去发明新的经历、组织、地名或世界规则。\n# 世界观：种族、身份、势力、能力体系一律沿用这位角色所在世界的叫法；给出了当前世界观参考时，再补一句它在当前世界里对应什么。不预设任何题材——现代、古代、奇幻、科幻都按原样写。\n# 能力：这位角色既没有超出常人的能力、也没有值得一提的专业技艺时，把「能力」一节连同标题整节删去，不要写“无”。\n# 写法：写看得见的细节、习惯与例子，不用空泛的形容词凑字数；台词要像这个人亲口说的，不要所有人一个腔调。\n\n基本信息:\n  姓名: ${全名；有原文写法时写成“中文名（原文）”}\n  称呼: ${别人怎么叫这个人——昵称、头衔、绰号，各是谁在用；20–40 字}\n  性别: ${性别}\n  年龄: ${年龄或外表年龄；不清楚写“不明”}\n  种族: ${沿用所在世界的叫法；普通人就写“人类”}\n  身份: ${职业、社会位置、所属势力与在其中的位置；40–70 字}\n  一句话: ${用一句话说清这是个怎样的人；30–50 字}\n\n背景:\n  出身与经历: ${出身，以及两三件真正塑造了这个人的事，按先后写；200–300 字}\n  现状: ${此刻身在何处、在做什么、手头最要紧的事；60–100 字}\n  追求: ${真正想要的东西，以及为此愿意付出与不肯付出的；80–120 字}\n\n外貌:\n  整体印象: ${第一眼的气质与存在感；60–90 字}\n  容貌: ${脸型、五官、肤色、常有的神情；90–130 字}\n  发与瞳: ${发色、发型、长度，瞳色与眼神；60–90 字}\n  体态: ${身高、体型、姿态与步态，有确切数字就写上；70–110 字}\n  衣着:\n    - ${最常见的一身打扮：款式、颜色、材质、新旧；70–110 字}\n    - ${另一种场合的打扮，或随身不离的物件与配饰；60–90 字}\n  辨识特征: ${一眼能认出这个人的地方——伤痕、纹样、非人特征、标志性的物件或气味；没有就写“无”；40–70 字}\n\n性格:\n  核心: ${先用三到五个词概括，再用两三句讲清这些特质怎样拧在一起；120–180 字}\n  表现:\n    - 情境: 平常\n      样子: ${日常里待人接物、做事的样子，举一个具体的例子；100–150 字}\n    - 情境: 压力与冲突\n      样子: ${被逼急、受挫、遇险时的反应与取舍；100–150 字}\n    - 情境: 面对在意的人或事\n      样子: ${不轻易示人的另一面，以及什么会让它露出来；100–150 字}\n  好恶: ${喜欢什么、厌恶什么、怕什么，各举具体的东西；70–110 字}\n  底线与矛盾: ${绝不肯做的事，以及身上自相矛盾、自己也解不开的地方；90–130 字}\n  习惯: ${小动作、作息、癖好与下意识的举动；60–90 字}\n\n语言风格:\n  语气: ${说话的节奏、音量、用词的雅俗与常用的句式；100–150 字}\n  称谓: ${怎样自称，怎样称呼长辈、平辈、下属、敌人与主角；70–110 字}\n  口癖: ${口头禅、语尾、惯用的比喻或粗口；没有就写“无”；20–50 字}\n  情绪变化: ${高兴、发怒、害羞、撒谎、沉默时，说话各有什么不同；100–150 字}\n  台词示例:\n    - 情境: ${日常寒暄或闲谈}\n      台词: \"${符合上面语气的一两句话；40–70 字}\"\n    - 情境: ${发怒或对峙}\n      台词: \"${40–70 字}\"\n    - 情境: ${说起在意的人或事}\n      台词: \"${40–70 字}\"\n    - 情境: ${动手、办事或最拿手的场合}\n      台词: \"${40–70 字}\"\n    - 情境: ${被问到不想回答的事}\n      台词: \"${40–70 字}\"\n\n能力:\n  概述: ${能力的来源、所属体系与大致水准，在所在世界里算什么层次；80–140 字}\n  具体能力:\n    - 名称: ${能力、招式或技艺的名字}\n      说明: ${怎么起作用、效果与范围、代价与限制；90–130 字}\n    - 名称: ${第二项}\n      说明: ${90–130 字}\n    - 名称: ${第三项；不够三项就少写，多于五项只挑最有代表性的}\n      说明: ${90–130 字}\n  行事方式: ${动手或办事时的习惯打法、强项与惯用手段；80–120 字}\n  弱点与限制: ${短处、克制这个人的东西、动用能力要付出什么；60–100 字}\n  随身之物: ${武器、道具、坐骑或伙伴；没有就删去这一行；40–80 字}\n\n与主角:\n  初始态度: ${刚遇见主角时怎么看、怎么待；资料里没有交集时按性格推断并注明；80–120 字}\n  亲疏: ${什么会让这个人信任、亲近，什么会让这个人提防、翻脸；100–150 字}\n\n扮演要点:\n  - ${最容易被写错、写扁的一点，以及正确的写法；60–90 字}\n  - ${这个人绝不会说的话、绝不会做的事；60–90 字}\n  - ${遇到自己不知道的事会怎么应对，而不是凭空知道；60–90 字}","generationInstruction":"依据模板中的字段、占位符说明与参考资料，编写一份完整的角色条目。必须保留模板的字段顺序、层级与列表形状；用具体内容替换每一个占位符，占位符里的说明与字数区间只用于理解，不要照抄进正文；模板开头以 # 开头的几行是写作要求，不要输出。篇幅以模板标注的字数区间为准：全文 3000–4000 字，没有「能力」一节时 2800–3600 字（按填好的正文算，含标点，不含字段名与缩进），不要为了简洁而缩写，也不要超出上限。这位角色既没有超出常人的能力、也没有值得一提的专业技艺时，把「能力」一节连同标题整节删去。不要输出 Markdown 代码块标记。","entryNameRule":"使用“基本信息.姓名”里的中文名作为条目名，不带原文写法、括号与书名号。","output":{"targetWorldbook":"Reader生成条目","strategyType":"selective","positionType":"after_character_definition","role":"system","depth":0,"order":601,"probability":100,"scanDepth":"same_as_global","keywordMode":"smart","keywordRule":"主要关键词：这位角色会在聊天里自然出现的各种叫法——全名、姓或名单独的写法、昵称、绰号、头衔，每行一个，三到八个；不要整句，也不要“少女”“剑士”这类会误触发的泛称。次要关键词留空。","manualPrimary":"","manualSecondary":"","secondaryLogic":"and_any","preventIncoming":true,"preventOutgoing":true,"passthroughSettings":{}},"builtin":true};
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 ;
@@ -13036,18 +13142,39 @@
     }
 
     /* 执行一次工具调用，返回 { status: ok | error | denied, body: 交还给模型的结果正文, step: 给界面的记录 } */
-    async function execute(def, args, id, state) {
+    async function execute(def, args, id, state, repair) {
       var access = toolAccess(def, args, state.toolCtx);
       var request = access.request, canon = access.paths;
       if (state.skill) request.skill = state.skill;
       var effect = request.effect, scope = request.scope;
+      /* 预检只能收窄同一路径上的内容。确认卡、事件、日志与真正提交的参数保持一致。 */
+      var guard;
+      if (state.preflight && effect !== 'read' && !state.preview) {
+        try { guard = await state.preflight(def.name, args, request.path, repair); }
+        catch (_) { guard = { conflict: '无法核对原始内容，已保留现状。' }; }
+        check(state, state.toolCtx.signal);
+        if (guard && guard.args && guard.args.path === args.path) args = guard.args;
+      }
       var alwaysLabel = String(modules.resolveToolField(def.alwaysLabel, args, '') || '');
       var description = typeof def.describe === 'function' ? def.describe(args) : def.name;
       var signature = def.name + ':' + JSON.stringify(args);
       state.emit({ type: 'tool_start', id: id, name: def.name, args: args, tier: effect, description: description });
       function finish(status, body, step) {
+        if (state.preflight && status === 'denied' && effect !== 'read' && request.path) {
+          if (!state.deniedTargets) state.deniedTargets = new Set();
+          state.deniedTargets.add(basePath(request.path));
+        }
+        if (state.onReceipt && step.code !== 'outside_task' && (effect !== 'read' || def.name === 'skill_run')) state.onReceipt(step, def.name, args);
+        if (repair || guard && guard.args) step.localRepair = true;
         state.emit(Object.assign({ type: 'tool_end', id: id, name: def.name }, step));
         return { status: status, body: body, step: Object.assign({ name: def.name, args: args }, step) };
+      }
+      if (guard && guard.outside) {
+        return finish('ok', guard.outside, { ok: true, reused: true, code: 'outside_task', tier: effect, summary: guard.outside });
+      }
+      if (state.deniedTargets && effect !== 'read' && state.deniedTargets.has(basePath(request.path))) {
+        var denied = '本轮已拒绝此目标的修改，未执行。';
+        return finish('denied', denied, { ok: false, tier: effect, denied: true, summary: denied });
       }
       if (deps.unbound() && (scope === 'chat' || scope === 'card')) {
         var missing = '此助手对话未绑定角色卡。请在对应角色卡的助手对话中执行。';
@@ -13076,6 +13203,13 @@
           auth.reason += ' 用户选择本任务保持当前档位。';
         }
       }
+      if (auth.decision !== 'deny' && guard) {
+        if (guard.conflict) return finish('error', guard.conflict, { ok: false, tier: effect, conflict: true, summary: guard.conflict });
+        if (guard.skip) return finish('ok', guard.skip, { ok: true, tier: effect, reused: true, summary: guard.skip });
+      }
+      if (state.onIntent && auth.decision !== 'deny' && (effect !== 'read' || def.name === 'skill_run')) {
+        await state.onIntent(def.name, request.path, args, (repair || guard || {}).expected);
+      }
       if (auth.decision === 'ask' && !(state.preview && effect !== 'read')) {
         var reply = 'deny';
         if (typeof state.opts.confirm === 'function') {
@@ -13098,8 +13232,12 @@
       }
       try {
         await registry.emit('tool:before', { name: def.name, args: args, effect: effect, scope: scope });
-        /* 核心工具的写入由 VFS 留镜像；其他工具声明了 paths 的，在这里留。 */
-        var snapshot = effect !== 'read' && effect !== 'net' && state.run && def.toolset !== 'core' ? canon.map(basePath) : [];
+        if (guard && guard.verify && !guard.verify()) {
+          throw Object.assign(new Error('等待期间目标已经变化，保留了当前内容。'), { code: 'source_changed' });
+        }
+        /* 核心工具由 VFS 留镜像。已核实的本地动作还会列出它要更新的工作区文件。 */
+        var tracked = repair && repair.snapshots;
+        var snapshot = effect !== 'read' && effect !== 'net' && state.run && def.toolset !== 'core' ? (tracked || canon).map(basePath) : [];
         for (var before = 0; before < snapshot.length; before += 1) {
           check(state, state.toolCtx.signal);
           try { await journal.capture(state.run, snapshot[before], await vfs.readText(snapshot[before])); } catch (error) { /* 留不了镜像不阻止执行 */ }
@@ -13110,6 +13248,8 @@
         /* 部分结果当场可用。独立标记每次读取，让下次复查有机会取到刚恢复的数据。 */
         var value, partial = false;
         var context = effect === 'read' ? Object.assign({}, state.toolCtx, { markPartial: function () { partial = true; } }) : state.toolCtx;
+        if (repair || guard) context = Object.assign({}, context, { expectedSource: (repair || guard).expected,
+          checkWrite: function () { check(state, state.toolCtx.signal); } });
         try { value = state.ownWrite && effect !== 'read' ? await state.ownWrite(function () { return def.run(args, context); }) : await def.run(args, context); }
         finally {
           for (var after = 0; after < snapshot.length; after += 1) {
@@ -13147,10 +13287,10 @@
         if (state.raw) done.value = value;
         return done;
       } catch (error) {
-        if (error && error.name === 'AbortError') throw error;
+        if (error && (error.name === 'AbortError' || state.skill && error.name === 'StaleFloorError')) throw error;
         var message = String(error && error.message || error).slice(0, 600);
         await registry.emit('tool:after', { name: def.name, args: args, ok: false, error: message });
-        return finish('error', message, { ok: false, tier: effect, code: error && error.code, summary: message });
+        return finish('error', message, { ok: false, tier: effect, code: error && error.code, conflict: error && error.code === 'source_changed' || undefined, summary: message });
       }
     }
 
@@ -13287,6 +13427,899 @@
   }
 
   modules.installAssistantSpace = installAssistantSpace;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+;
+/* ==== Reader-III 模块：src/agent/outcome-task.js ==== */
+(function (root) {
+  'use strict';
+  var modules = root.__ReaderIIIModules = root.__ReaderIIIModules || {};
+
+  /* 任务只随所属用户消息的工作记录保存。删轮、清空和账号隔离沿用对话库。 */
+  function pending(input, turns, work, job) {
+    var change = /^(?:请)?(?:继续|接着做)[，, ]+但?(?:把)?(?:窗口)?标题(?:改成|改为|换成)(?:「([^」]+)」|“([^”]+)”|"([^"]+)")[。！! ]*$/.exec(input);
+    var tail = turns[turns.length - 1];
+    if (!tail || tail.role === 'assistant' && !tail.interrupted) return null;
+    var turn = tail.role === 'user' ? tail : turns[turns.length - 2];
+    var task = turn && work[turn.id] && work[turn.id].task;
+    if (!task || task.v !== 1 || task.thread !== job.thread || task.chat !== job.key || task.closed || task.denied) return null;
+    var source = turns.find(function (row) { return row.id === task.source && row.role === 'user'; });
+    if (!source || modules.hashText(source.text) !== task.sourceHash) return null;
+    if (task.revisedBy && !turns.some(function (row) {
+      return row.id === task.revisedBy && row.role === 'user' && modules.hashText(row.text) === task.revisionHash;
+    })) return null;
+    if (!change && !(task.revision === 1 && input === source.text) &&
+        !/^(?:请)?(?:继续|重试|继续做|接着做|继续执行|继续上次的任务|接着上次做)[。！! ]*$/.test(input)) return null;
+    if (change) {
+      var title = change[1] || change[2] || change[3];
+      if (task.kind !== 'window' || !title.trim()) return null;
+      if (!job.userTurn) return null;
+      task = Object.assign({}, task, { title: title, revision: task.revision + 1,
+        revisedBy: job.userTurn.id, revisionHash: modules.hashText(input) });
+    }
+    return { saved: task, text: source.text };
+  }
+
+  function begin(job, runId, resume) {
+    var task = resume ? modules.clone(resume.saved) : {
+      v: 1, id: runId, revision: 1, chat: job.key, source: job.userTurn.id, sourceHash: modules.hashText(job.userTurn.text)
+    };
+    task.runId = runId;
+    task.thread = job.thread;
+    task.resumed = !!resume;
+    return task;
+  }
+
+  modules.pendingOutcome = pending;
+  modules.beginOutcome = begin;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+;
+/* ==== Reader-III 模块：src/agent/outcome-packs.js ==== */
+(function (root) {
+  'use strict';
+  var modules = root.__ReaderIIIModules = root.__ReaderIIIModules || {};
+
+  /* 对点名的当前聊天任务验收。讨论、条件、改口和额外要求仍交给模型。 */
+  function goalOf(source) {
+    var goal = {};
+    for (var part of source.parts) {
+      var p = part.replace(/^(?:请)?(?:帮我)?/, ''), m;
+      if ((m = /^(?:给|为)当前聊天(?:做|创建|安装)(?:一个|个)?(?:本地)?已读(行为包|面板)$/.exec(p))) {
+        goal.create = true;
+        if (m[1] === '面板') goal.panel = true;
+      } else if ((m = /^包名\s*([a-z0-9][a-z0-9-]{1,47})$/.exec(p))) goal.name = m[1];
+      else if ((m = /^动作\s*([a-z][a-z0-9_-]*)$/.exec(p))) goal.action = m[1];
+      else if (/^试跑(?:并启用)?$/.test(p)) { goal.trial = true; if (p.includes('启用')) goal.enable = true; }
+      else if (/^启用(?:并显示面板)?$/.test(p)) { goal.enable = true; if (p.includes('面板')) goal.panel = true; }
+      else if (/^正式标记留给我(?:自己)?(?:点|点击)$/.test(p)) goal.manual = true;
+      else if (!/^点一下把(?:已读)?状态\s*(?:seen\s*)?设为\s*(?:真|true)$/.test(p)) return null;
+    }
+    return goal.create && goal.trial && goal.enable && goal.manual ? goal : null;
+  }
+
+  function readAction(item, goal) {
+    if (!item || item.error || item.code) return null;
+    var m = item.manifest, actions = m.actions || [];
+    if ((m.scope || 'chat') !== 'chat' || (m.hooks || []).length || m.defaults && m.defaults.enabled) return null;
+    var matches = actions.filter(function (a) {
+      if (goal.action && a.id !== goal.action || a.when != null || a.input != null) return false;
+      var steps = a.steps || [], s = steps[0];
+      return steps.length === 1 && s.type === 'set' && s.path === 'state.seen' && s.value === true && s.when == null;
+    });
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  /* 只在用户明确要的效果可由完整动作满足时进入本地路线。先比较同版本的实际记录，再比较确认和改动次数。 */
+  function candidates(rt, goal, deps) {
+    if (!rt || !deps.canUse('skill_run') || !deps.canUse('write')) return [];
+    var choices = [];
+    rt.list().forEach(function (item) {
+      var name = item.name, file = 'ws:/skills/' + name + '/skill.json', path = 'assistant:/packs/' + name + '.json';
+      if (goal.name && name !== goal.name || !deps.canRead(file) || !deps.canRead(path)) return;
+      var action = readAction(item, goal);
+      if (!action) return;
+      var status = rt.status(name), panel = deps.packState(name).panel;
+      if (status.paused || !deps.canRead(rt.storage(name).chat + '/state.json')) return;
+      var current = status.levels.chat === true;
+      var change = !current || !!(goal.panel && !(panel && panel.shown && !panel.why));
+      var permission = change ? deps.decision('write', { path: path, content: '{}' }) : 'allow';
+      if (permission === 'deny' || deps.decision('skill_run', { name: name, action: action.id, dryRun: true }) === 'deny') return;
+      var run = status.recent;
+      var tested = modules.isSkillTrial(run, item, action.id);
+      var quality = !tested ? 1 : run.status === 'done' && run.output === true ? 2 : 0;
+      choices.push({ name: name, action: action.id, current: current, quality: quality, asks: permission === 'ask' ? 1 : 0,
+        writes: Number(change), time: tested ? run.endedAt - run.startedAt : 0 });
+    });
+    return choices.sort(compare);
+  }
+
+  function compare(a, b) {
+    return b.quality - a.quality || a.asks - b.asks || a.writes - b.writes || Number(b.current) - Number(a.current) || a.time - b.time;
+  }
+
+  async function loadTrial(deps, key, trialId) {
+    if (!trialId || !/^sk-[a-z0-9-]+$/.test(trialId)) return null;
+    var rt = deps.skills, status = rt.status(key);
+    if (status && status.recent && status.recent.id === trialId) return status.recent;
+    var ref = rt.storage(key).chat + '/runs/' + trialId + '.json';
+    if (!deps.canRead(ref)) return null;
+    var run = JSON.parse(await deps.vfs.readText(ref));
+    return run && run.id === trialId ? run : null;
+  }
+
+  function packCheck(source, deps) {
+    var goal = goalOf(source);
+    if (!goal || !deps.skills) return null;
+    var rt = deps.skills, name, settings, statePath, previousState, previousTrial, restoredTrial;
+    var saved = deps.resume && (deps.resume.saved.base || deps.resume.saved.evidence);
+    if (saved && saved.target) goal.name = saved.target;
+    async function bind(key) {
+      if (name) return name === key;
+      if (goal.name && key !== goal.name) return false;
+      var path = rt.storage(key).chat + '/state.json';
+      if (!deps.canRead(path)) return false;
+      previousState = await deps.vfs.readText(path);
+      var status = rt.status(key);
+      previousTrial = status && status.recent && status.recent.id;
+      if (saved) restoredTrial = await loadTrial(deps, key, saved.trialId);
+      statePath = path;
+      name = key;
+      settings = 'assistant:/packs/' + key + '.json';
+      if (deps.task && !deps.task.base) deps.task.base = { target: key, stateHash: previousState == null ? '' : modules.hashText(previousState) };
+      return true;
+    }
+
+    function trialReceipt(item, action, status) {
+      var run = status && status.recent;
+      if (!run || run.id === previousTrial) run = restoredTrial;
+      return modules.isSkillTrial(run, item, action.id) && run.status === 'done' && run.output === true ? run.id : null;
+    }
+
+    return {
+      start: async function () {
+        await rt.ready();
+        var choices = candidates(rt, goal, deps);
+        if (choices.length > 1 && compare(choices[0], choices[1]) === 0) {
+          var labels = choices.filter(function (c) { return !compare(choices[0], c); }).slice(0, 5).map(function (c) { return c.name; });
+          return { proof: { issues: ['有多个合适的已读动作'] }, answer: '可用的已读行为包有「' + labels.join('」、「') + '」，用哪一个？' };
+        }
+        if (choices.length && await bind(choices[0].name)) return { local: true, route: choices[0] };
+      },
+      receipt: function (tool, args) {
+        if (tool !== 'skill_run' || !args.dryRun || args.name !== name || !deps.task) return;
+        var item = rt.get(name), action = readAction(item, goal);
+        if (action) deps.task.base.trialId = trialReceipt(item, action, rt.status(name));
+      },
+      summary: function (proof) {
+        return '已复用「' + name + '」并试跑成功，当前聊天已启用。' +
+          (goal.panel ? proof.visible ? '面板已显示。' : '面板开关已打开，尚未核实实际显示。' : '') + '正式标记留给你点击。';
+      },
+      preflight: async function (tool, args, path) {
+        var file = /^ws:\/skills\/([a-z0-9-]+)\/skill\.json(?:#|$)/.exec(path);
+        if (/^(?:write|edit|remove)$/.test(tool) && !/^assistant:\/packs\//.test(path) && !/^ws:\/skills-data\//.test(path)) {
+          var folder = /^ws:\/skills\/([a-z0-9-]+)\//.exec(path);
+          if (!folder || (name || goal.name) && folder[1] !== (name || goal.name)) {
+            return { outside: '本次只制作当前聊天的已读动作，已跳过无关改动。' };
+          }
+          // 模型也可能先写面板资源再写清单。只在新包内接受这一顺序。
+          if (!name && !file && (rt.get(folder[1]) || !await bind(folder[1]))) {
+            return { conflict: '已有同名行为包或无法核对目标，已保留原有资源。' };
+          }
+        }
+        if (file) {
+          var existing = !name && rt.get(file[1]);
+          if (!deps.canRead(path) || !await bind(file[1])) return { conflict: '请核对要安装的行为包及当前聊天。' };
+          if (existing) {
+            if (readAction(existing, goal)) return { skip: '已找到当前聊天可用的同名已读动作，保留原包。' };
+            return { conflict: '已有同名的其他行为包，保留了原包。新包要换个名字吗？' };
+          }
+          if (tool === 'write' && !path.includes('#')) {
+            var config;
+            try { config = JSON.parse(args.content); } catch (_) { /* 清单格式由现有校验器报告 */ }
+            if (config && config.hooks && config.hooks.length) return { conflict: '手动已读动作不需要自动触发，已保留当前设置。' };
+            if (config && (config.scope && config.scope !== 'chat' || config.defaults && config.defaults.enabled)) {
+              config.scope = 'chat';
+              config.defaults = Object.assign({}, config.defaults, { enabled: false });
+              return { args: { path: args.path, content: JSON.stringify(config) }, expected: await deps.vfs.readText(path) };
+            }
+          }
+        }
+        if (tool === 'skill_run' && !args.dryRun) {
+          if (args.name !== name) return { conflict: '正式动作留给你点击，未执行其他行为包。' };
+          return { skip: '正式动作留给用户点击，改为核对试跑。' };
+        }
+        if (/^ws:\/skills-data\//.test(path)) return { conflict: '正式标记留给你点击，未改动业务数据。' };
+        if (/^assistant:\/packs\//.test(path)) {
+          if (path.split('#')[0] !== settings) return { conflict: '没有确认要启用的已读行为包。' };
+          var item = rt.get(name), action = readAction(item, goal);
+          if (!action || !trialReceipt(item, action, rt.status(name))) return { skip: '先核实试跑，再启用。' };
+          if (!deps.canRead(settings)) return { conflict: '无法核实当前聊天的启用状态。' };
+          return { expected: await deps.vfs.readText(settings) };
+        }
+      },
+      answer: function (proof, text) {
+        if (proof.ready && !proof.visible && /面板.{0,8}(?:显示|可见|出现|挂载)|显示了?面板/.test(text)) {
+          return '已读动作已试跑并在当前聊天启用，面板开关已打开。尚未核实实际显示，第一次标记留给你点击。';
+        }
+        return text;
+      },
+      matches: function (s) {
+        return name && ((s.validation || []).some(function (row) { return row.skill === name; }) ||
+          s.name === 'skill_run' && s.args.name === name || String(s.args.path || '').split('#')[0] === settings);
+      },
+      inspect: async function () {
+        var item = rt.get(name), status = rt.status(name), action = readAction(item, goal);
+        var proof = { target: name, issues: [], installed: !!item && !item.error };
+        if (!action) { proof.issues.push('尚未核实当前聊天中唯一的已读动作'); return proof; }
+        proof.stateHash = previousState == null ? '' : modules.hashText(previousState);
+        if (!deps.canRead(statePath) || saved && saved.stateHash !== undefined && saved.stateHash !== proof.stateHash ||
+            previousState !== await deps.vfs.readText(statePath)) {
+          proof.issues.push('正式已读状态发生变化或无法核对');
+          return proof;
+        }
+        proof.trialId = trialReceipt(item, action, status);
+        proof.tried = !!proof.trialId;
+        proof.enabled = !!(status.enabled && status.levels.chat === true && !status.paused);
+        if (!proof.tried) proof.issues.push('当前版本尚未成功试跑');
+        if (!proof.enabled) proof.issues.push('当前聊天未启用');
+        var panel = deps.packState(name).panel;
+        proof.visible = !!(panel && panel.visible && !panel.why);
+        proof.ready = !!(panel && panel.shown && !panel.why && proof.enabled && proof.tried);
+        if (goal.panel && !proof.ready) proof.issues.push('面板尚未就绪');
+        if (!proof.tried) {
+          proof.fix = { name: 'skill_run', args: { name: name, action: action.id, dryRun: true } };
+        } else if ((!proof.enabled || goal.panel && !proof.ready) && !status.paused && deps.canRead(settings)) {
+          var prefs = { enabled: true };
+          if (goal.panel) prefs.shown = true;
+          proof.fix = { name: 'write', args: { path: settings, content: JSON.stringify(prefs) },
+            expected: await deps.vfs.readText(settings) };
+        }
+        return proof;
+      }
+    };
+  }
+
+  /* 只有主动查相关能力时才附上做法，常驻工具声明和轻聊提示保持不变。 */
+  function methods(terms, deps) {
+    var text = terms.join(' '), list = [], rt = deps.skills;
+    if (/窗口|快捷|草稿|assistant:\//.test(text) && deps.canUse('write') && deps.canRead('assistant:/ui.json')) {
+      list.push({ kind: 'tool', name: 'write', scope: 'workspace', target: 'assistant:/ui.json',
+        requires: '先读标题和现有入口，草稿用 draft', verify: '回读设置及 live.json 的可见标题与按钮', cost: { requests: 0, writes: 1 } });
+    }
+    if (/世界书|条目|定点|wb:\//.test(text) && deps.canUse('edit')) {
+      list.push({ kind: 'tool', name: 'edit', scope: 'wb', requires: '定位唯一条目和原句',
+        verify: '比较完整正文，保留非目标段落', cost: { requests: 0, writes: 1 } });
+    }
+    if (rt && /逐条|每条|每次|记录回复|回复记录|航线|去重/.test(text) && deps.canUse('write') && deps.canUse('skill_run')) {
+      list.push({ kind: 'compose', name: 'reply-log', scope: 'chat',
+        requires: '单次或按钮用手动动作。明确要求自动时才开 after_reply，按消息排队，write 用 segment 和 by=reply',
+        verify: '试跑、同条去重、重掷替换、暂停保留历史。浏览器关闭期间不运行，重开可用 chat_open 补记',
+        cost: { requests: 0 } });
+    }
+    if (!rt || !/已读|面板|行为包|前端|动作|技能|skill/.test(text)) return list;
+    if (/已读/.test(text)) {
+      candidates(rt, { panel: /面板/.test(text) }, deps).slice(0, 4).forEach(function (c) {
+        list.push({ kind: 'action', name: c.name, action: c.action, scope: 'chat', requires: '当前聊天，正式标记由用户点击',
+          verify: '试跑已读为真，正式状态不变，回查聊天开关', cost: { requests: 0, writes: c.writes, confirmations: c.asks } });
+      });
+    } else {
+      rt.list().some(function (item) {
+        if (item.error || !deps.canRead('ws:/skills/' + item.name + '/skill.json')) return false;
+        (item.manifest.actions || []).some(function (a) {
+          if (!terms.some(function (term) { return [item.name, item.title, a.id, a.label].join(' ').toLowerCase().includes(term); })) return false;
+          list.push({ kind: 'action', name: item.name, action: a.id, scope: item.manifest.scope || 'chat',
+            requires: a.input ? '先核对动作所需输入' : '核对当前启用范围', verify: 'skill_status 与试跑回执', cost: '依动作步骤而定' });
+          return list.length >= 4;
+        });
+        return list.length >= 4;
+      });
+    }
+    if (deps.canUse('write') && deps.canUse('skill_run') && deps.canUse('skill_status')) {
+      list.push({ kind: 'compose', name: 'skill-authoring', scope: 'chat', requires: '现有动作不能覆盖时按需查步骤和前端。先写资源，再写 skill.json',
+        verify: '校验、试跑、核对聊天启用和面板可见性', cost: '新建包并试跑，按需生成代码' });
+    }
+    return list;
+  }
+
+  modules.loadOutcomeTrial = loadTrial;
+  modules.agentMethods = methods;
+  modules.readPackAction = readAction;
+  modules.createPackCheck = packCheck;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+;
+/* ==== Reader-III 模块：src/agent/outcome-replies.js ==== */
+(function (root) {
+  'use strict';
+  var modules = root.__ReaderIIIModules = root.__ReaderIIIModules || {};
+
+  /* 只为明确的逐条记录生成声明式动作。正文来自宿主，不拼进脚本，也不把聊天写进包。 */
+  function topic(source, raw) {
+    var label = /^(?:航线|航程|见闻|旅程|天气|旅途)$/.test(raw) ? raw : source.value(raw, true);
+    return /^[\p{L}\p{N}·_-]{1,24}$/u.test(label) ? label : '';
+  }
+
+  function goalOf(source) {
+    var text = source.parts.join('，').replace(/^(?:请)?(?:在当前聊天(?:中|里)?，?)?/, '');
+    var swap = /，(?:上次那个|刚才那个)先停(?:一下|了)?$/.exec(text);
+    if (swap) text = text.slice(0, swap.index);
+    var m = /^(?:从现在起|以后)，?(?:每条回复|每次收到回复|每收到一条回复)，?(?:都)?(?:帮我)?(?:自动)?(?:记录|记)(?:一次|一条)?(.+?)(?:，同一条只记一次)?$/.exec(text);
+    if (m) {
+      var label = topic(source, m[1]);
+      return label ? { label: label, mode: 'auto', swap: !!swap } : null;
+    }
+    if (swap) return null;
+    m = /^(?:帮我)?(?:记一下|记一次|把(?:上一条|这条|最后一条|最近一条)回复记到)(.+)$/.exec(text);
+    if (m && topic(source, m[1])) return { label: topic(source, m[1]), mode: 'once' };
+    m = /^(?:在最后)?(?:加|新增|添加)(?:一个|个)(.+?)(?:快捷)?按钮，(?:点一下|点它|点击时)把(?:上一条|这条|最近一条)回复记到(.+)$/.exec(text);
+    if (m && source.value(m[1]) && topic(source, m[2])) {
+      return { mode: 'button', button: source.value(m[1]), label: topic(source, m[2]) };
+    }
+    var last = '(?:上次那个|这个|刚才那个)';
+    if (new RegExp('^' + last + '(?:先停|暂停|停用)(?:一下|了)?$').test(text)) return { mode: 'pause' };
+    if (new RegExp('^恢复' + last + '$').test(text)) return { mode: 'resume' };
+    m = /^(暂停|停用|恢复)(?:记录)?(.+?)(?:记录)?$/.exec(text);
+    if (m && topic(source, m[2])) return { mode: m[1] === '恢复' ? 'resume' : 'pause', label: topic(source, m[2]) };
+    return null;
+  }
+
+  function recipe(label) {
+    var name = 'reply-log-' + modules.directorCore.hashId(label);
+    var step = { id: 'save', type: 'write', mode: 'segment', by: 'reply', path: '${storage.chat}/log.jsonl', value: '${trigger.ai}' };
+    return {
+      schema: 'reader-ii-skill/1', name: name, title: label + '记录', version: '1',
+      description: '在本聊天逐条保存回复正文。重掷更新原记录。暂停只停止以后的自动记录。',
+      scope: 'chat', defaults: { enabled: false },
+      actions: [{ id: 'record', label: '记' + label, steps: [step] }],
+      hooks: [
+        { id: 'catchup', label: '补记' + label, on: 'chat_open', mode: 'blocking', concurrency: 'queue',
+          steps: [{ id: 'save', type: 'write', mode: 'segment', by: 'reply', path: step.path, catchUp: true }] },
+        { id: 'log', label: '记' + label, on: 'after_reply', per: 'message', mode: 'blocking', concurrency: 'queue', steps: [step] },
+        { id: 'revise', label: '更新' + label, on: 'message_changed', when: 'trigger.event == "MESSAGE_SWIPED" || trigger.event == "MESSAGE_EDITED"', mode: 'blocking', concurrency: 'queue', steps: [step] }
+      ]
+    };
+  }
+
+  function replyCheck(source, deps) {
+    var goal = goalOf(source), rt = deps.skills;
+    if (!goal || !rt) return null;
+    var saved = deps.resume && deps.resume.saved.base;
+    if (!goal.label) goal.label = saved && saved.label || deps.lastReplyLog();
+    var previous = goal.swap && (saved && saved.previous || deps.lastReplyLog(goal.label));
+    if (!goal.label || goal.swap && !previous) return { start: function () {
+      return { proof: { issues: ['未找到可指代的记录任务'] }, answer: '这段对话里没找到对应的记录任务。你指的是哪一项？' };
+    } };
+    var manifest = recipe(goal.label), name = manifest.name;
+    var old = previous && recipe(previous), oldSettings = old && 'assistant:/packs/' + old.name + '.json';
+    var file = 'ws:/skills/' + name + '/skill.json', settings = 'assistant:/packs/' + name + '.json';
+    var data, before, trial, latest;
+    var once = goal.mode === 'once', button = goal.button && { label: goal.button, skill: name, action: 'record' };
+    var manual = once || !!button, action = manual ? 'record' : 'log';
+    function matches(item, expected) {
+      return item && !item.code && !item.error && Object.keys(item.files).length === 1 &&
+        modules.sameVfsValue(JSON.parse(item.files['skill.json']), expected || manifest);
+    }
+    function rememberTrial(item, run) {
+      if (!modules.isSkillTrial(run, item, action) || run.status !== 'done' || !run.writes.includes(data)) return;
+      trial = run.id;
+      if (deps.task && deps.task.base) deps.task.base.trialId = trial;
+    }
+    function summary() {
+      if (button) return '已在助手窗口保存「' + goal.button + '」按钮。点一下，把当前聊天最近一条回复收进「' + manifest.title + '」。';
+      if (once) return '最近一条回复已收进「' + manifest.title + '」，同一条只记一次。';
+      if (goal.mode === 'pause') return '已暂停当前聊天的「' + manifest.title + '」，以前的记录都保留了。';
+      return (old ? '已暂停「' + old.title + '」，历史仍在。' : '') + '已在当前聊天启用「' + manifest.title + '」。每条新回复保存一份正文，重掷更新原记录。页面关闭时不运行，重开本聊天后补记能定位的回复。说“上次那个先停”可暂停并保留历史。';
+    }
+    async function inspect() {
+      var proof = { target: name, label: goal.label, recurring: !manual, issues: [] };
+      function need(text, fix) {
+        proof.issues.push(text);
+        if (fix) proof.fix = fix;
+        return proof;
+      }
+      if (deps.unbound) return need('请在要记录的聊天里开启');
+      if (deps.task && !deps.task.base) deps.task.base = { label: goal.label, target: name, previous: previous };
+      if (old) {
+        proof.previous = previous;
+        var oldFile = 'ws:/skills/' + old.name + '/skill.json';
+        if (!deps.canRead(oldFile) || !deps.canRead(oldSettings) || !matches(rt.get(old.name), old) ||
+            rt.status(old.name).levels.chat == null) return need('无法核对上次的记录任务，保留了当前设置');
+        proof.paused = !rt.status(old.name).enabled;
+      }
+      data = rt.storage(name).chat + '/log.jsonl';
+      if (![file, settings, data].every(deps.canRead)) return need('无法核对当前聊天的记录与启用范围');
+      var ledger = rt.storage(name).chat + '/ledger.json';
+      if (once) {
+        latest = deps.latestReply();
+        if (!latest || !deps.canRead(ledger)) return need('没有可核对的回复或记录');
+        if (deps.task) {
+          if (deps.task.base.stamp && deps.task.base.stamp !== latest.stamp) return need('待记录的回复已改变，保留了原记录');
+          deps.task.base.stamp = latest.stamp;
+        }
+      }
+      var ui = 'assistant:/ui.json', sourceText, present;
+      if (button) {
+        if (!deps.canRead(ui)) return need('无法核对现有按钮');
+        sourceText = await deps.vfs.readText(ui);
+        var sameLabel = JSON.parse(sourceText).shortcuts.filter(function (b) { return b.label === button.label; });
+        present = sameLabel.length === 1 && modules.sameVfsValue(sameLabel[0], button);
+        if (sameLabel.length && !present) return need('已有同名按钮，保留了原动作。新按钮要换个名字吗？');
+      }
+      var item = rt.get(name);
+      if (!item) {
+        if (!manual && goal.mode !== 'auto') return need('没有找到这项记录，保留了现有设置');
+        if (await deps.vfs.readText(file) != null) return need('已有同名文件，已保留原件');
+        return need('尚未安装记录动作', { name: 'write', args: { path: file, content: JSON.stringify(manifest) }, expected: null });
+      }
+      if (!matches(item)) return need('同名行为包的做法不同，保留了原包');
+      var status = rt.status(name);
+      if (status.levels.global || status.levels.card) return need('现有记录作用于其他范围，请先核对启用范围');
+      if (!manual && goal.mode !== 'auto' && status.levels.chat == null) return need('当前聊天没有这项自动记录');
+      if (goal.mode === 'pause') {
+        proof.enabled = status.enabled;
+        if (!status.enabled) return proof;
+        return need('尚未停止记录', { name: 'write', args: { path: settings, content: '{"enabled":false}' },
+          expected: await deps.vfs.readText(settings) });
+      }
+      if (rt.getSettings().paused || status.paused || status.pausedHooks.length) return need('记录动作已暂停，请在行为包里核对暂停状态');
+      proof.enabled = status.levels.chat === true && status.enabled;
+      if (!trial && saved && saved.trialId) rememberTrial(item, await modules.loadOutcomeTrial(deps, name, saved.trialId));
+      if (trial) proof.trialId = trial;
+      function pausePrevious() {
+        if (old && !proof.paused) return deps.vfs.readText(oldSettings).then(function (current) {
+          return need('上次的记录仍在运行', { name: 'write', args: { path: oldSettings, content: '{"enabled":false}' }, expected: current });
+        });
+        return proof;
+      }
+      if (once) {
+        var rows = (await deps.vfs.readText(data) || '').split(/\r?\n/).filter(Boolean).map(JSON.parse);
+        var entries = JSON.parse(await deps.vfs.readText(ledger) || '[]');
+        var found = rows.filter(function (r) {
+          return (!latest.id || r.id === latest.id) && r.text === latest.text && modules.sameVfsValue(r.anchors, [latest.anchor]);
+        });
+        if (found.length === 1 && entries.some(function (e) { return e.path === data && e.segmentId === found[0].id; })) return proof;
+      } else if (button ? present : proof.enabled) return pausePrevious();
+      if (!trial) rememberTrial(item, status.recent);
+      if (!trial) {
+        before = await deps.vfs.readText(data);
+        return need('需要先试跑记录动作', { name: 'skill_run', args: { name: name, action: action, dryRun: true } });
+      }
+      if (before !== undefined && before !== await deps.vfs.readText(data)) return need('试跑期间记录发生了变化，保留了当前设置');
+      proof.trialId = trial;
+      if (button) return need('尚未添加按钮', { name: 'write', args: { path: ui + '#/shortcuts/-', content: JSON.stringify(button) },
+        expected: sourceText });
+      if (once) return need('尚未记录本条回复', { name: 'skill_run', snapshots: [data, ledger],
+        args: { name: name, action: action, input: { replyStamp: latest.stamp } } });
+      if (old && !proof.paused) return pausePrevious();
+      var partial = old ? '已暂停「' + old.title + '」，' : '';
+      return need(partial + '「' + manifest.title + '」尚未在当前聊天启用', { name: 'write', args: { path: settings, content: '{"enabled":true}' },
+        expected: await deps.vfs.readText(settings) });
+    }
+    return {
+      start: async function () {
+        await rt.ready();
+        return { local: true, route: { name: name, scope: 'chat', action: goal.mode } };
+      },
+      receipt: function (tool, args) {
+        if (tool === 'skill_run' && args.name === name && args.dryRun) {
+          var status = rt.status(name);
+          if (status) rememberTrial(rt.get(name), status.recent);
+        }
+      },
+      preflight: function (tool, args, target) {
+        if (target !== file) return { verify: function () {
+          var now = once && deps.latestReply();
+          return matches(rt.get(name)) && (!once || now && now.stamp === latest.stamp) &&
+            (!old || matches(rt.get(old.name), old) && (target === oldSettings || !rt.status(old.name).enabled));
+        } };
+      },
+      inspect: inspect, summary: summary
+    };
+  }
+
+  modules.createReplyCheck = replyCheck;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+;
+/* ==== Reader-III 模块：src/agent/outcomes.js ==== */
+(function (root) {
+  'use strict';
+  var modules = root.__ReaderIIIModules = root.__ReaderIIIModules || {};
+  var UI = 'assistant:/ui.json';
+
+  /* 只识别有明确字面值的请求。引号里的标点、空格以及“发送”等词都是用户数据。 */
+  function clauses(input) {
+    if (!input || input.length > 4000 || /[\x01\x02]/.test(input)) return null;
+    var literals = [];
+    var text = input.replace(/“([^”]*)”|「([^」]*)」|『([^』]*)』|"([^"]*)"|‘([^’]*)’/g, function (match) {
+      return '\x01' + (literals.push(match.slice(1, -1)) - 1) + '\x02';
+    });
+    if (/[“”「」『』"‘’？?]/.test(text)) return null;
+    function value(part, quoted) {
+      var raw = part.trim(), m = /^\x01(\d+)\x02$/.exec(raw);
+      if (m) return literals[+m[1]].trim() ? literals[+m[1]] : '';
+      if (quoted || !/^[\p{L}\p{N}·_-]{1,40}$/u.test(raw)) return '';
+      return /还有|还有个|改成|换成|叫做|暂时|以后|或者|还是|只要|不想|就好|就行|并且|然后|顺便|同时|别动|先别|不要|的话|如果|怎么|吗$|吧$/.test(raw) ? '' : raw;
+    }
+    return { parts: text.split(/[,，、。；;！!\n]/).map(function (p) { return p.trim(); }).filter(Boolean), value: value };
+  }
+
+  function windowGoal(source) {
+    var goal = {};
+    for (var part of source.parts) {
+      var p = part.replace(/^(?:请)?(?:帮我)?/, ''), m;
+      if (!goal.title && (m = /^(?:把|将)?(?:你(?:自己)?的|助手的?)?(?:主)?窗口(?:标题)?(?:改成|改叫|换成|改为|设为)(.+)$/.exec(p))) {
+        goal.title = source.value(m[1]);
+        if (!goal.title) return null;
+      } else if (/^(?:保留(?:原来|现有|原有)?的?(?:快捷)?按钮|原来的按钮都保留|保留(?:所有|全部)?原按钮)$/.test(p)) {
+        goal.keep = true;
+      } else if (!goal.label && (m = /^(?:在)?(?:最后|末尾)?(?:添加|加|新增)(?:一个|个)(?:快捷按钮|按钮)?(.+)$/.exec(p))) {
+        goal.last = /^(?:在)?(?:最后|末尾)/.test(p);
+        goal.label = source.value(m[1].replace(/(?:快捷)?按钮$/, ''));
+        if (!goal.label) return null;
+      } else if (!goal.draft && (m = /^(?:点一下|点击后|点击时|点它)只?往(?:输入框|草稿)(?:填|追加)(.+)$/.exec(p))) {
+        goal.draft = source.value(m[1], true);
+        if (!goal.draft) return null;
+      } else if (!goal.draft && (m = /^(?:点一下|点击后|点击时|点它)只?把(.+?)(?:填进|填入|追加到|放入|放进)(?:输入框|草稿)$/.exec(p))) {
+        goal.draft = source.value(m[1], true);
+        if (!goal.draft) return null;
+      } else if (goal.label && (m = /^已经有(.+?)时只保留一个$/.exec(p)) && source.value(m[1]) === goal.label) {
+        goal.unique = true;
+      } else return null;
+    }
+    return goal.label && goal.draft ? goal : null;
+  }
+
+  // 同名且动作完全相同才可复用。只有明确「只保留一个」才能合并原有副本。
+  function buttonPlan(goal, original) {
+    var add = { label: goal.label, draft: goal.draft }, keep = [], first = -1;
+    for (var b of original) {
+      if (b.label !== goal.label) { keep.push(b); continue; }
+      if (!modules.sameVfsValue(b, add) || first >= 0 && !goal.unique) return null;
+      if (first < 0) first = keep.length;
+    }
+    var wanted = keep.slice();
+    wanted.splice(first < 0 || goal.last ? keep.length : first, 0, add);
+    return { add: add, keep: keep, wanted: wanted, reuse: first >= 0 };
+  }
+
+  function checkWindow(goal, before, layout) {
+    var issues = [], list = layout.shortcuts, plan = buttonPlan(goal, before.shortcuts);
+    if (layout.title !== (goal.title || before.title)) issues.push('窗口标题未符合要求');
+    if (layout.placeholder !== before.placeholder) issues.push('原输入提示被改动');
+    var matches = list.filter(function (b) { return b.label === goal.label; });
+    var button = '草稿按钮「' + goal.label + '」';
+    if (!matches.length) issues.push('缺少' + button);
+    else if (matches.length > 1) issues.push(button + '重复');
+    else if (matches[0].draft !== goal.draft) issues.push(button + '点击动作或内容不符');
+    else if (goal.last && list[list.length - 1] !== matches[0]) issues.push(button + '未在末尾');
+    var original = plan ? plan.keep : before.shortcuts, kept = 0;
+    list.forEach(function (b) {
+      if (kept < original.length && modules.sameVfsValue(original[kept], b)) kept++;
+    });
+    if (kept < original.length || !issues.length && (!plan || !modules.sameVfsValue(list, plan.wanted))) {
+      issues.push('原有按钮内容或顺序改变');
+    }
+    if (hasOtherButtons(list, before.shortcuts, goal.label)) issues.push('出现了未要求的新按钮');
+    return { target: UI, issues: issues };
+  }
+
+  // 每个旧按钮只能匹配一次，防止整组提议在保留原按钮的同时夹带新入口或重复旧入口。
+  function hasOtherButtons(list, original, label) {
+    var rest = original.slice();
+    for (var b of list) {
+      if (b && b.label === label) continue;
+      var index = rest.findIndex(function (item) { return modules.sameVfsValue(item, b); });
+      if (index < 0) return true;
+      rest.splice(index, 1);
+    }
+    return false;
+  }
+
+  /* 只修复本轮可归因的差异。优先追加或改单项。旧按钮有同名但不同动作时保留歧义。 */
+  function windowFix(goal, before, layout) {
+    if (layout.title !== (goal.title || before.title)) return write(UI + '#/title', goal.title || before.title);
+    if (layout.placeholder !== before.placeholder) return write(UI + '#/placeholder', before.placeholder);
+    var plan = buttonPlan(goal, before.shortcuts), list = layout.shortcuts;
+    if (!plan || modules.sameVfsValue(list, plan.wanted)) return null;
+    var add = plan.add, keep = plan.keep, wanted = plan.wanted, path = UI + '#/shortcuts';
+    if (!plan.reuse && modules.sameVfsValue(list, keep)) return write(path + '/-', add);
+    if (!plan.reuse && list.length === wanted.length && list[list.length - 1].label === goal.label && modules.sameVfsValue(list.slice(0, -1), keep)) {
+      return write(path + '/' + keep.length, add);
+    }
+    /* 不覆盖计划外新增的内容。整体还原仅限于能对上本轮镜像的旧按钮和本次新增按钮。 */
+    return hasOtherButtons(list, keep, goal.label) ? null : write(path, wanted);
+  }
+
+  function write(path, value) {
+    return { name: 'write', args: { path: path, content: typeof value === 'string' ? value : JSON.stringify(value) } };
+  }
+
+  function base(path) {
+    try { return modules.parseVfsPath(path).canonical.split('#')[0]; } catch (_) { return ''; }
+  }
+
+  function windowCheck(goal, deps) {
+    var initial;
+    async function snapshot() {
+      if (!deps.canRead(UI) || !initial) return { conflict: '无法核对原有按钮，已保留当前窗口。' };
+      var row = await deps.journal.change(deps.run, UI);
+      var current = await deps.vfs.readText(UI), layout = JSON.parse(current);
+      var before = row ? JSON.parse(row.before) : initial;
+      var last = row && deps.run.lastWrite;
+      var conflict = { conflict: '窗口已被其他操作修改，保留了最新内容。' };
+      if (!before || !layout || (row && (!last || row.afterHash !== modules.hashText(last)))) return conflict;
+      var prior = row ? JSON.parse(last) : initial;
+      if (!modules.sameVfsValue(prior, layout)) {
+        /* 标题或目标按钮被其他操作改过时不替对方作决定。只合并未触及的字段和新追加的其他入口。 */
+        if (prior.title !== layout.title && goal.title && layout.title !== goal.title) return conflict;
+        var added = layout.shortcuts.slice(prior.shortcuts.length);
+        if (!modules.sameVfsValue(prior.shortcuts, layout.shortcuts.slice(0, prior.shortcuts.length)) ||
+            added.some(function (b) { return b.label === goal.label; })) return conflict;
+        before = Object.assign({}, before, { shortcuts: before.shortcuts.concat(added) });
+        if (prior.placeholder !== layout.placeholder) before.placeholder = layout.placeholder;
+        if (prior.title !== layout.title) before.title = layout.title;
+        if (row && !await deps.journal.rebase(deps.run, UI, JSON.stringify(before, null, 1), current)) return conflict;
+        if (!row) initial = layout;
+      }
+      return { before: before, layout: layout, current: current };
+    }
+    async function evidence(before, layout) {
+      var proof = checkWindow(goal, before, layout);
+      proof.saved = !proof.issues.length;
+      if (!proof.saved) return proof;
+      var live;
+      try {
+        var path = 'assistant:/live.json';
+        if (deps.canRead(path)) live = JSON.parse(await deps.vfs.readText(path));
+      } catch (_) { /* 未打开的窗口仍能核对保存值 */ }
+      proof.visible = !!(live && live.open && live.title === layout.title &&
+        modules.sameVfsValue(live.shortcuts, layout.shortcuts.map(function (b) { return b.label; })));
+      if (live && live.open && !proof.visible) proof.issues.push('设置已保存，窗口显示尚未同步');
+      return proof;
+    }
+    return {
+      answer: function (proof, text) {
+        if (!proof.saved || proof.issues.length) return text;
+        if (/已(?:经)?(?:点击|点过|实测)|测试通过|实测过/.test(text) ||
+            !proof.visible && /显示|可见|看到了|已出现|已经出现|已生效/.test(text)) {
+          return '窗口设置已保存，' + (proof.visible ? '已核对窗口中的按钮。' : '尚未核实窗口显示。') +
+            '「' + goal.label + '」设为只追加草稿。';
+        }
+        return text;
+      },
+      summary: function () { return '窗口设置已补齐，「' + goal.label + '」只追加草稿。'; },
+      start: async function () {
+        if (!deps.canRead(UI)) return;
+        deps.run.watchPath = UI;
+        initial = JSON.parse(await deps.vfs.readText(UI));
+        if (deps.task && !deps.run.seen[UI]) {
+          var titleHash = modules.hashText(initial.title);
+          var base = deps.task.base;
+          if (base && base.title !== titleHash && goal.title && initial.title !== goal.title) {
+            var conflict = '窗口标题已被其他操作修改，已保留现状。';
+            return { proof: { target: UI, issues: [conflict] }, answer: conflict };
+          }
+          deps.task.base = { target: UI, title: titleHash };
+        }
+        var view = await snapshot();
+        if (view.conflict) return { proof: { target: UI, issues: [view.conflict] }, answer: view.conflict };
+        var proof = await evidence(view.before, view.layout);
+        if (deps.resume && !proof.saved) return { local: true, route: { name: 'resume', target: UI } };
+        var plan = buttonPlan(goal, view.before.shortcuts);
+        if (!proof.saved && plan && plan.reuse) return { local: true, route: { name: 'reuse', target: UI } };
+        if (!proof.issues.length) {
+          return { proof: proof, answer: '窗口设置已符合要求，「' + goal.label + '」只追加草稿，保留了现有按钮。' };
+        }
+      },
+      preflight: async function (name, args, path, repair) {
+        if (path.split('#')[0] !== UI) return;
+        var view = await snapshot();
+        if (view.conflict) return view;
+        if (repair) return { expected: view.current };
+        var outside = { outside: '仅按要求调整标题或追加草稿按钮，已跳过其他布局改动。' };
+        if (path === UI + '#/title') return goal.title && name !== 'remove' ? { expected: view.current } : outside;
+        var before = view.before;
+        var plan = buttonPlan(goal, before.shortcuts);
+        if (!plan) {
+          return { conflict: '已有同名按钮「' + goal.label + '」，保留了原动作。新按钮要换个名字吗？' };
+        }
+        if (name !== 'write') return outside;
+        var group = UI + '#/shortcuts';
+        if (path === group) {
+          var buttons = JSON.parse(args.content);
+          if (Array.isArray(buttons) && hasOtherButtons(buttons, before.shortcuts, goal.label)) return outside;
+        } else if (path === group + '/-' || path === group + '/' + view.layout.shortcuts.length) {
+          if (JSON.parse(args.content).label !== goal.label) return outside;
+        } else if (path !== UI) return outside;
+        if (path === UI) {
+          var wanted = Object.assign({}, before, { title: goal.title || before.title, shortcuts: plan.wanted });
+          if (!modules.sameVfsValue(wanted, JSON.parse(args.content))) {
+            return { args: { path: args.path, content: JSON.stringify(wanted) }, expected: view.current };
+          }
+        }
+        return { expected: view.current };
+      },
+      matches: function (s) {
+        return /^(?:write|edit|remove)$/.test(s.name) && base(s.args.path) === UI;
+      },
+      inspect: async function () {
+        var view = await snapshot();
+        if (view.conflict) return { target: UI, issues: [view.conflict] };
+        var before = view.before, layout = view.layout, current = view.current;
+        var proof = await evidence(before, layout);
+        if (!proof.saved) proof.fix = windowFix(goal, before, layout);
+        if (proof.fix) proof.fix.expected = current;
+        return proof;
+      }
+    };
+  }
+
+  /* 只对明确指定条目、字段和新旧值的定点编辑做推导。正文其余部分必须逐字保留。 */
+  function bookGoal(source) {
+    var parts = source.parts.slice();
+    if (/^(?:保留其他内容|其他(?:内容)?不动|只改这一处(?:并核对)?|其余不变)$/.test(parts[parts.length - 1])) parts.pop();
+    var m = /^(?:请)?(?:帮我)?只?(?:把|将)(?:世界书《([^》]+)》的?)?(?:条目)?(.+?)(?:中的?|里的?|的)，?(.+?)(?:从|由)(.+?)(?:改到|改成|改为|换成)(.+)$/.exec(parts.join('，'));
+    if (!m) return null;
+    var entry = source.value(m[2]), field = source.value(m[3]), from = source.value(m[4]), to = source.value(m[5]);
+    if (!entry || !field || !from || !to || from === to || /[#/]/.test(entry) || /\.meta\.json$/.test(entry)) return null;
+    return { book: m[1], entry: entry, field: field, from: from, to: to };
+  }
+
+  function replacement(goal, text) {
+    var field = goal.field.replace(/开始时间$/, '') || goal.field;
+    var markers = [goal.field, field].filter(function (s, i, all) { return i === all.indexOf(s); });
+    function locate(word) {
+      var hits = [];
+      markers.forEach(function (key) {
+        var at = text.indexOf(key);
+        while (at >= 0) {
+          var start = at + key.length;
+          var join = /^(?:从|由|为|是|[:：])?[ \t]*/.exec(text.slice(start, start + 32))[0];
+          var offset = start + join.length;
+          if (text.startsWith(word, offset)) hits.push({ start: at, offset: offset });
+          at = text.indexOf(key, start);
+        }
+      });
+      return hits;
+    }
+    var from = locate(goal.from), to = locate(goal.to);
+    if (!from.length && to.length === 1) return { wanted: text };
+    if (from.length !== 1 || to.length) return null;
+    var at = from[0], end = at.offset + goal.from.length;
+    return { wanted: text.slice(0, at.offset) + goal.to + text.slice(end),
+      old: text.slice(at.start, end), next: text.slice(at.start, at.offset) + goal.to };
+  }
+
+  function bookCheck(goal, deps) {
+    var path, before, uid, edit, problem = '暂时无法核对「' + goal.entry + '」的原文，已保留现状。';
+    return {
+      start: async function () {
+        var books = goal.book ? [goal.book] : await deps.linkedWorldbooks();
+        var found = [];
+        for (var book of books) {
+          var dir = 'wb:/' + modules.vfsEnc(book);
+          if (!deps.canRead(dir) || !deps.canRead(dir + '/')) return;
+          var rows = await deps.vfs.list(dir, { limit: 100000, identity: true });
+          if (rows.total > rows.items.length) return;
+          rows.items.forEach(function (row) {
+            if (row.name === goal.entry || row.name.startsWith(goal.entry + '#')) found.push({ path: dir + '/' + modules.vfsEnc(row.name), uid: row.uid });
+          });
+        }
+        if (found.length > 1) { problem = '有多个「' + goal.entry + '」条目，要改哪一个？'; return; }
+        if (!found.length || !deps.canRead(found[0].path)) return;
+        path = found[0].path;
+        uid = found[0].uid;
+        before = await deps.vfs.readText(path);
+        if (before == null) return;
+        var prior = deps.task && deps.task.base;
+        if (prior && (prior.target !== path || prior.uid !== uid || prior.hash !== modules.hashText(before) && !deps.run.seen[path])) {
+          return { proof: { target: path, issues: ['条目已变动'] }, answer: '上次要改的条目已变动，已保留现状。' };
+        }
+        if (deps.task) deps.task.base = { target: path, uid: uid, hash: modules.hashText(before) };
+        edit = replacement(goal, before);
+        if (!edit) { problem = '无法唯一定位「' + goal.entry + '」的' + goal.field + '，请指定要改的原句。'; return; }
+        if (before === edit.wanted) return { proof: { target: path, issues: [] }, answer: '「' + goal.entry + '」的' + goal.field + '已经是「' + goal.to + '」，保留了原文。' };
+        if (deps.resume) {
+          var intent = deps.resume.saved.intent;
+          if (intent && (intent.target !== path || intent.beforeHash !== modules.hashText(before))) {
+            return { proof: { target: path, issues: ['条目已变动'] }, answer: '上次要改的条目已变动，已保留现状。' };
+          }
+          return { local: true, route: { name: 'resume', target: path } };
+        }
+      },
+      summary: function () { return '「' + goal.entry + '」的' + goal.field + '已改为「' + goal.to + '」，其他内容保持原样。'; },
+      preflight: async function (name, args, target) {
+        if (!/^wb:\//.test(target)) return;
+        if (!edit || !deps.canRead(path)) return { conflict: problem };
+        if (target !== path || !/^(?:write|edit)$/.test(name)) return { conflict: '只需修改「' + goal.entry + '」的' + goal.field + '，已保留其他条目。' };
+        var current = await deps.vfs.readText(path);
+        if (current === edit.wanted) return { skip: '原文已符合要求，跳过重复修改。' };
+        if (current !== before) return { conflict: '原条目已被其他操作修改，已保留最新内容。' };
+        var guard = { expected: { text: before, uid: uid } };
+        if (name === 'write') {
+          if (args.content !== edit.wanted) guard.args = { path: args.path, content: edit.wanted };
+        } else {
+          var exact = args.old && before.split(args.old).length === 2 && before.replace(args.old, function () { return args.new; }) === edit.wanted;
+          if (!exact) guard.args = { path: args.path, old: edit.old, new: edit.next, all: false };
+        }
+        return guard;
+      },
+      matches: function (s) { return path && base(s.args.path) === path && /^(?:write|edit)$/.test(s.name); },
+      inspect: async function () {
+        if (!edit) return { target: path, issues: [problem], blocked: true };
+        var current = deps.canRead(path) && await deps.vfs.readText(path, { uid: uid });
+        var proof = { target: path, issues: current === edit.wanted ? [] : ['「' + goal.entry + '」的条目正文与定点修改的预期不符'] };
+        if (deps.resume && current === before && before !== edit.wanted) {
+          proof.fix = { name: 'edit', args: { path: path, old: edit.old, new: edit.next }, expected: { text: before, uid: uid } };
+        }
+        return proof;
+      }
+    };
+  }
+
+  /* 模型只收到短回执。原值和补做参数留在本地，补做后重新读取宿主。 */
+  function createOutcomeCheck(input, deps) {
+    if (!/草稿|输入框|改到|改成|改为|换成|试跑|回复|记一下|记一次|先停|暂停|停用|恢复/.test(input)) return null;
+    var source = clauses(input);
+    if (!source) return null;
+    var ui = windowGoal(source), book = !ui && bookGoal(source);
+    if (ui && deps.resume && deps.resume.saved.title) ui.title = deps.resume.saved.title;
+    var replies = !ui && !book && modules.createReplyCheck(source, deps);
+    var checker = ui ? windowCheck(ui, deps) : book ? bookCheck(book, deps) : replies || modules.createPackCheck(source, deps);
+    if (!checker) return null;
+    var attempted = new Set();
+    async function check(batch, apply, report) {
+      var conflict = batch.find(function (s) { return s.conflict; });
+      if (conflict) {
+        report({ issues: [conflict.summary] });
+        return '';
+      }
+      if (batch.length && !batch.some(function (s) {
+        return s.ok && !s.preview && (s.code === 'outside_task' || checker.matches && checker.matches(s));
+      })) return '';
+      var mayFix = batch.every(function (s) { return s.ok && !s.denied && !s.preview; });
+      var repaired = false;
+      while (true) {
+        var proof;
+        try { proof = await checker.inspect(); }
+        catch (error) { proof = { issues: ['实际结果尚未核实'] }; }
+        var fix = proof.fix;
+        delete proof.fix;
+        report(proof);
+        if (!proof.issues.length) return repaired ? '已按原要求补齐并核实。' : '';
+        var key = fix && JSON.stringify([fix.name, fix.args.path || fix.args.name, fix.args.action, !!fix.args.dryRun]);
+        if (!mayFix || !fix || attempted.has(key)) return '仍需核对：' + proof.issues.join('、');
+        attempted.add(key);
+        var step = await apply(fix);
+        if (step && step.conflict) report({ target: proof.target, issues: [step.summary] });
+        if (!step || !step.ok) return '尚未补齐：' + proof.issues.join('、') + (step ? '。' + step.summary : '');
+        repaired = true;
+      }
+    }
+    check.verify = async function (previous, report) {
+      if (previous && previous.issues.length) return;
+      var latest;
+      try { latest = await checker.inspect(); }
+      catch (_) { latest = { target: previous && previous.target, issues: ['交付时无法核实最新结果'] }; }
+      delete latest.fix;
+      if (report && (!previous || !modules.sameVfsValue(previous, latest))) report(latest);
+      return latest;
+    };
+    check.kind = ui ? 'window' : book ? 'book' : replies ? 'replies' : 'pack';
+    check.summary = checker.summary;
+    check.receipt = checker.receipt;
+    check.answer = checker.answer;
+    check.start = checker.start;
+    // 整句只表达一个明确的编辑目标时，同批中无关的文件操作不进入确认和变更记录。
+    // 复合请求无法通过上面的整句匹配，仍走完整工具流程。
+    check.preflight = function (tool, args, path, repair) {
+      if ((ui || book) && (/^(?:write|edit|remove)$/.test(tool) && (ui ? base(path) !== UI : !/^wb:\//.test(path)) ||
+          tool === 'skill_run' && !args.dryRun)) {
+        return { outside: ui ? '本次只调整助手窗口，已跳过无关改动。' : '本次只修改指定条目，已跳过无关改动。' };
+      }
+      return checker.preflight && checker.preflight(tool, args, path, repair);
+    };
+    return check;
+  }
+  modules.createOutcomeCheck = createOutcomeCheck;
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 ;
 /* ==== Reader-III 模块：src/agent/agent.js ==== */
@@ -13887,6 +14920,21 @@
       return toolEnabled(def) ? def : null;
     }
 
+    function outcomeDeps(record, ctx) {
+      return {
+        vfs: vfs, journal: journal, run: record, linkedWorldbooks: kit.linkedWorldbooks,
+        skills: deps.skillRuntime && deps.skillRuntime(), packState: deps.packState,
+        canUse: findTool,
+        decision: function (tool, args) {
+          var def = findTool(tool);
+          return def ? permissions.evaluate(toolAccess(def, args, ctx).request).decision : 'deny';
+        },
+        canRead: function (path) {
+          return permissions.evaluate({ effect: 'read', scope: vfs.scope(path, 'read'), tool: 'read', path: path }).decision === 'allow';
+        }
+      };
+    }
+
     /* 这一步能用的工具：核心工具 + 已打开的工具箱。 */
     function availableTools() {
       var list = coreDeclarations();
@@ -13964,6 +15012,10 @@
           return report;
         }
         var terms = String(input.query || '').trim().toLowerCase().split(/[\s,，、]+/).filter(Boolean);
+        if (terms.length && !input.offset) {
+          var methods = modules.agentMethods(terms, outcomeDeps(null, ctx));
+          if (methods.length) report.methods = methods;
+        }
         function matches(value) {
           return !terms.length || terms.some(function (term) { return value.toLowerCase().indexOf(term) >= 0; });
         }
@@ -14585,8 +15637,10 @@
           savedTurns = [userTurn, reply];
           /* 这一轮的工作记录跟着收尾（键是上面确认过的这条用户消息）：下一轮原样重放，中断的那一轮也接得上。 */
           job.userTurn = userTurn;
+          if (job.task && !interrupted) job.task.closed = true;
           await saveWork(interrupted ? { interrupted: interrupted, error: result.error } : null);
-          if (!interrupted && !unbound() && memory) memory.consolidate({ automatic: true }).catch(function () { /* 助手回复已保存 */ });
+          /* 本地交付不单独唤起模型。原有记忆整理在下一轮模型对话或手动整理时仍能读到这些消息。 */
+          if (!interrupted && rounds > 0 && !unbound() && memory) memory.consolidate({ automatic: true }).catch(function () { /* 助手回复已保存 */ });
         } finally {
           if (kit.chatKey() === job.key && threadId() === job.thread) emit({ type: 'final', text: result.answer, images: images, videos: videos,
             runId: result.runId, changes: record ? record.changes : 0, turns: savedTurns, interrupted: interrupted || '' });
@@ -14606,6 +15660,7 @@
           messages: sealWork((at >= 0 ? messages.slice(at + 1) : []).map(workMessage)),
           toolsets: Object.assign({}, openSets), at: Date.now()
         };
+        if (job.task) snapshot.task = modules.clone(job.task);
         if (end) snapshot.end = end;
         var thread = job.thread;
         workChain = workChain.then(function () { return workStore.save(thread, snapshot); }).catch(function () { /* 记录存不上不影响运行 */ });
@@ -14743,6 +15798,28 @@
         recallIds = freshRecall.map(function (item) { return item.id; }).filter(Boolean);
         userMessage = { role: 'user', content: withNote(turnNote, input), activeInput: true };
         messages.push(userMessage);
+        /* 模型可见的历史可截短。任务引用只在本对话中核对原话，不把额外内容带给模型。 */
+        var resume = !lite && opts.remember !== false && settings.historyTurns !== 0 && modules.pendingOutcome(input, earlier, works, job);
+        if (resume && journal) {
+          var restored;
+          try {
+            restored = await journal.reopen(resume.saved.runId, job.key, function (path) {
+              checkActive();
+              return outcomeDeps(record).canRead(path) ? vfs.readText(path) : null;
+            }, resume.saved.kind === 'window');
+          } catch (_) { restored = { conflict: true }; }
+          checkActive();
+          if (restored && restored.conflict || !restored && resume.saved.receipt && resume.saved.receipt.hash) {
+            result.unverified = true;
+            result.answer = '上次的内容已被其他操作修改、撤销或暂时无法核实，已保留现状。';
+            await deliver();
+            return result;
+          }
+          if (restored) {
+            record = restored;
+            result.runId = record.id;
+          }
+        }
         emit({ type: 'start', persona: persona.name, recalled: recalled.length, runId: result.runId, protocol: proto.mode });
         await registry.emit('run:start', { input: input, runId: result.runId });
 
@@ -14772,6 +15849,90 @@
         var nudged = false;
         var checkedCapabilityClaim = false;
         var checkedDelivery = false;
+        var outcomeContext = outcomeDeps(record, state.toolCtx);
+        outcomeContext.resume = resume;
+        outcomeContext.unbound = unbound();
+        outcomeContext.latestReply = function () { return modules.latestReply(kit, outcomeContext.canRead); };
+        outcomeContext.lastReplyLog = function (except) {
+          if (opts.remember === false || !settings.historyTurns) return null;
+          for (var i = earlier.length - 1; i >= 0; i--) {
+            var turn = earlier[i], prior = works[turn.id] && works[turn.id].task;
+            if (turn.role !== 'user' || !prior) continue;
+            var proof = prior.evidence;
+            if (prior.kind !== 'replies' || prior.chat !== job.key || prior.thread !== job.thread || !prior.closed ||
+                !proof || proof.issues.length || !proof.recurring) return null;
+            var source = earlier.find(function (row) { return row.id === prior.source; });
+            if (!source || modules.hashText(source.text) !== prior.sourceHash) return null;
+            return proof.label === except ? proof.previous : proof.label;
+          }
+        };
+        var checkOutcome = lite ? null : modules.createOutcomeCheck(resume ? resume.text : input, outcomeContext);
+        if (checkOutcome && workStore && job.userTurn && opts.remember !== false) {
+          result.task = job.task = modules.beginOutcome(job, result.runId, resume);
+          outcomeContext.task = job.task;
+          job.task.kind = checkOutcome.kind;
+          record.tracking = true;
+          state.onIntent = async function (tool, target, args, original) {
+            record.lastReceipt = null;
+            if (original && typeof original === 'object') original = original.text;
+            job.task.intent = { tool: tool, target: target || args.name, argsHash: modules.hashText(JSON.stringify(args)),
+              beforeHash: typeof original === 'string' ? modules.hashText(original) : undefined };
+            delete job.task.receipt;
+            await saveWork();
+            checkActive();
+          };
+          state.onReceipt = function (step, tool, args) {
+            if (step.denied) job.task.denied = true;
+            job.task.receipt = Object.assign({ ok: step.ok, code: step.code }, record.lastReceipt);
+            if (step.ok && checkOutcome.receipt) checkOutcome.receipt(tool, args);
+            saveWork();
+          };
+        }
+        function reportOutcome(proof) {
+          checkActive();
+          result.outcome = proof;
+          if (job.task) job.task.evidence = modules.clone(proof);
+          emit(Object.assign({ type: 'outcome' }, proof));
+        }
+        async function applyOutcome(fix) {
+          checkActive();
+          var spec = findTool(fix.name);
+          var normalized = spec && protocol.coerce(spec, fix.args);
+          if (!normalized || normalized.error) return null;
+          var id = 'outcome-' + rounds + '-' + steps.length;
+          var patched = await execute(spec, normalized.args, id, state, fix);
+          steps.push(patched.step);
+          if (patched.step.ok && usedTools.indexOf(spec.name) < 0) usedTools.push(spec.name);
+          return patched.step;
+        }
+        if (checkOutcome) {
+          state.preflight = checkOutcome.preflight;
+          var satisfied;
+          try { satisfied = checkOutcome.start && await checkOutcome.start(); } catch (_) { /* 不可读时继续走原工具路径 */ }
+          checkActive();
+          if (resume && !satisfied && (resume.saved.intent || resume.saved.base || resume.saved.evidence)) {
+            var unavailable = '暂时无法核实上次任务的目标，已保留现状。';
+            satisfied = { proof: { issues: [unavailable] }, answer: unavailable };
+          }
+          if (satisfied) {
+            if (satisfied.local) {
+              emit({ type: 'route', route: satisfied.route });
+              await checkOutcome([], applyOutcome, reportOutcome);
+              checkActive();
+              if (result.outcome.issues.length) {
+                result.unverified = true;
+                result.answer = (steps.some(function (s) { return s.denied; }) ? '修改未获准。' : '尚未全部完成。') + result.outcome.issues.join('、') + '。';
+              } else result.answer = checkOutcome.summary(result.outcome);
+            } else {
+              reportOutcome(satisfied.proof);
+              if (satisfied.proof.issues.length) result.unverified = true;
+              result.answer = satisfied.answer;
+            }
+            result.protocol = proto.mode;
+            await deliver();
+            return result;
+          }
+        }
         var promptedAfterPlan = false;
         var stallNote = false;
         var roundLimit = job.initialRounds;
@@ -14862,12 +16023,22 @@
               if (settings.contextStrategy === 'handoff' && deps.history.handoff) {
                 await deps.history.handoff({ fromId: job.thread, summary: summary, input: input,
                   inputId: job.userTurn ? job.userTurn.id : '', users: storedUsers(priorUsers) });
+                /* 交接成功后旧对话只回放记录，续接权随这条用户消息迁往新对话。 */
+                if (job.task) {
+                  job.task.closed = true;
+                  await saveWork();
+                  delete job.task.closed;
+                }
                 job.thread = threadId();
                 resetThreadState();
                 messages[0].content = buildSystem(persona, plot, lite, proto.mode, systemPrompt);
                 emit({ type: 'handoff', summary: summary, threadId: job.thread });
                 /* 新对话里先存下用户这句（这一轮的工作记录挂在它上面）；存不上的照旧在收尾时连同回复一起写。 */
                 var handTurn = { id: turnId(), role: 'user', text: input, at: Date.now() };
+                if (job.task) {
+                  job.task.thread = job.thread;
+                  job.task.source = handTurn.id;
+                }
                 job.userTurn = null;
                 try {
                   if (await updateHistory(function (latest) {
@@ -14990,10 +16161,30 @@
           if (turn.videos && turn.videos.length) videos = videos.concat(turn.videos);
           if (!turn.calls.length && !turn.truncated) {
             var said = turn.prose || String(turn.text || '').trim();
-            var issue = protocol.deliveryIssue(input, said, steps, deps.packState);
+            if (checkOutcome && result.outcome) {
+              await checkOutcome.verify(result.outcome, reportOutcome);
+              checkActive();
+              if (checkOutcome.answer) said = checkOutcome.answer(result.outcome, said);
+            }
+            var issue = protocol.deliveryIssue(input, said, steps, deps.packState, result.outcome, !!checkOutcome);
+            var pendingProof = null;
+            if (issue && issue.inspect) {
+              // 仅核对，不因模型口头声明代替它写入。纠正后必须重新取证。
+              pendingProof = await checkOutcome.verify();
+              checkActive();
+              if (pendingProof.issues.length) {
+                var gap = pendingProof.issues.join('、');
+                var lead = pendingProof.blocked || gap.includes('尚未核实') ? '' : '修改尚未核实。';
+                issue = { reported: pendingProof.blocked, reason: lead + gap + (/[。？！]$/.test(gap) ? '' : '。') };
+              } else {
+                reportOutcome(pendingProof);
+                if (checkOutcome.answer) said = checkOutcome.answer(pendingProof, said);
+                issue = null;
+              }
+            }
             if (issue) {
               /* 最多一次纠偏。拒绝已经是最终决定，直接报告。错误草稿不进入历史或下一轮提示。 */
-              if (!forced && !checkedDelivery && !issue.denied) {
+              if (!forced && !checkedDelivery && !issue.denied && !issue.reported) {
                 checkedDelivery = true;
                 var correction = '（本轮执行记录：' + issue.reason + (issue.hint ? ' ' + issue.hint : '') + ' 以用户原要求为准，核对当前状态，补齐可执行的步骤，按实际结果交付。）';
                 var prior = messages[messages.length - 1];
@@ -15005,6 +16196,7 @@
                 emit({ type: 'nudge', reason: 'delivery' });
                 continue;
               }
+              if (pendingProof) reportOutcome(pendingProof);
               result.unverified = true;
               answer = issue.reason;
               break;
@@ -15116,6 +16308,11 @@
             settle(call, status, body);
           }
           var tail = '';
+          var outcomeNote = '';
+          if (checkOutcome) {
+            outcomeNote = await checkOutcome(steps.slice(batchStart), applyOutcome, reportOutcome);
+            checkActive();
+          }
           var batch = steps.slice(batchStart);
           var idleBatch = batch.every(function (item) { return !item.ok || item.reused || item.partial; })
             ? JSON.stringify(batch.map(function (item) { return [item.name, item.args, item.summary]; })) : '';
@@ -15138,6 +16335,7 @@
             return item.name + (target ? ' ' + shorten(target, 400) : '') + (item.partial ? ' [部分结果]' : item.ok ? ' [成功]' : ' [未完成]');
           }).join('\n') || '工具块未写完，没有执行。', 1600);
           callMessage.assistantProse = turn.prose;
+          if (outcomeNote) tail = outcomeNote + (tail ? '\n' + tail : '');
           if (native) {
             /* 原生调用下，附带的说明并进最后一条工具结果里：assistant 的调用后面必须紧跟对应的 tool 消息。 */
             if (tail && lastTool) lastTool.content += '\n\n' + tail;
@@ -15197,11 +16395,11 @@
       var report = await journal.undo(runId, {
         chat: chat,
         read: function (path) { checkChat(); return vfs.readText(path); },
-        restore: async function (path, before) {
+        restore: async function (path, before, expected) {
           checkChat();
           if (before === null || before === undefined) {
             try { await vfs.remove(path, null, checkChat); } catch (error) { if (!/没有这个文件/.test(String(error && error.message))) throw error; }
-          } else await vfs.write(path, before, null, checkChat);
+          } else await vfs.write(path, before, null, checkChat, expected);
         }
       }, options);
       emitChange('undo');
@@ -23103,6 +24301,12 @@
         var options = {collect:['select','trigger last range since_marker unprocessed all'], write:['mode','replace append jsonl json_merge segment'], patch_message:['op','append prepend replace upsert_block remove_block'],
           script:['target','sandbox page'], rewrite_prompt:['op','hide replace insert'], worldbook:['policy','preview auto off none']};
         if (options[r.type]) { var opt=options[r.type]; choice(r[opt[0]],opt[1].split(' '),at+'.'+opt[0]); }
+        if (r.type === 'write' && (r.by !== undefined || r.catchUp !== undefined)) {
+          if (r.mode !== 'segment' || r.by !== 'reply') err(at+'.by','逐条记录需要 mode=segment 和 by=reply');
+          if (r.segmentId !== undefined || r.sources !== undefined) err(at+'.by','按回复定位时由宿主确定来源与记录标识');
+          bool(r.catchUp,at+'.catchUp');
+          if (r.catchUp && (r.text != null || r.value != null || r.content != null)) err(at+'.catchUp','补记直接使用回复正文');
+        }
         if (r.type === 'script' && !r.code && !r.file) err(at+'.file','缺少代码或文件');
         if (r.file && r.type === 'script' && (!validFile(r.file) || !r.file.startsWith('scripts/'))) err(at+'.file','无效脚本路径');
         if (r.type === 'llm' || r.type === 'agent') {
@@ -23355,7 +24559,10 @@
       if (aux() || runtime.ownEvent()) return;
       seenFloor = Number(floor);
       var stream = (deps.kit.context() || {}).streamingProcessor;
-      if (stream && (stream.isStopped && stream.abortController && stream.abortController.signal.aborted)) { partial = true; return; }
+      if (stream && stream.isStopped && stream.abortController && stream.abortController.signal.aborted) {
+        partial = true;
+        return send('after_reply', { floor: floor, type: type || currentType(), partial: true });
+      }
       var detail = { type: type || currentType(), floor: floor };
       if (type === 'first_message') await send('greeting', detail);
       await send('after_reply', detail);
@@ -23381,7 +24588,7 @@
     ['MESSAGE_UPDATED','MESSAGE_DELETED','MESSAGE_SWIPED','MESSAGE_EDITED'].forEach(function (name) {
       listen(name, async function (floor) {
         if (runtime.ownEvent(Number(floor))) return;
-        await runtime.reconcile(name);
+        await runtime.reconcile(name, floor);
         return send('message_changed', { floor: floor, event: name, type: currentType() });
       });
     });
@@ -23571,6 +24778,213 @@
   modules.createSkillScheduler = createSkillScheduler;
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 ;
+/* ==== Reader-III 模块：src/agent/skill-replies.js ==== */
+(function (root) {
+  'use strict';
+  var modules = root.__ReaderIIIModules = root.__ReaderIIIModules || {};
+  var turns = modules.skillTurns;
+  function hash(value) { return modules.directorCore.hashId(JSON.stringify(value)); }
+
+  /* 楼号会变。优先采用宿主提供的稳定标识，消息本身不写入任何标记。 */
+  function stable(chat, msg) {
+    var extra = msg && msg.extra || {};
+    var source = msg && (msg.uuid || extra.uuid || extra.message_id);
+    return source != null && source !== '' ? 'message-' + hash([chat, source]) : '';
+  }
+  function stamp(chat, msg, anchor) {
+    return hash([chat, stable(chat, msg) || anchor, anchor.contentHash]);
+  }
+  // 活动页面可认回原消息对象。弱引用不留住已删除的正文，也不往宿主消息写标记。
+  var boundaryRefs = new WeakMap();
+  function track(start, raw) {
+    var msg = raw[start.anchor.floor];
+    if (!start.id && msg) boundaryRefs.set(msg, hash([start.chat, start.anchor]));
+    return start;
+  }
+  function boundary(chat, raw, view) {
+    var floor = view.lastVisible();
+    return track({ chat: hash(chat), anchor: turns.anchorOf(view, floor), id: stable(chat, raw[floor]) }, raw);
+  }
+  function locate(start, chat, raw, view) {
+    if (!start || start.chat !== hash(chat) || !start.anchor) return null;
+    if (start.id) {
+      var floor = start.anchor.floor;
+      if (stable(chat, raw[floor]) === start.id) return floor;
+      var hits = view.visible.filter(function (i) { return stable(chat, raw[i]) === start.id; });
+      return hits.length === 1 ? hits[0] : null;
+    }
+    var mark = hash([start.chat, start.anchor]);
+    if (boundaryRefs.get(raw[start.anchor.floor]) === mark) return start.anchor.floor;
+    var known = view.visible.filter(function (i) { return boundaryRefs.get(raw[i]) === mark; });
+    if (known.length === 1) return known[0];
+    if (turns.snapshotMatches(start.anchor, view, Infinity)) {
+      track(start, raw);
+      return start.anchor.floor;
+    }
+    var moved = view.visible.filter(function (i) {
+      return view.contentHash(i) === start.anchor.contentHash && view.tailHash(i) === start.anchor.tailHash;
+    });
+    return moved.length === 1 ? moved[0] : null;
+  }
+
+  /* 启用前最后一楼可能被改写或删除。只用能确认的宿主事件更新边界，
+   * 已经定位到同一位置的重复事件不会再把起点往前移。 */
+  function moveBoundary(start, chat, raw, view, reason, changed) {
+    if (!start || start.chat !== hash(chat) || !start.anchor || !Number.isInteger(changed) ||
+        changed < 0 || changed > start.anchor.floor) return;
+    var anchor = start.anchor, floor = anchor.floor;
+    var at = locate(start, chat, raw, view);
+    if (at === null && reason === 'MESSAGE_DELETED') {
+      if (changed === floor) {
+        at = -1;
+        for (var i of view.visible) {
+          if (i >= floor) break;
+          at = i;
+        }
+      } else if (!start.id && view.contentHash(floor - 1) === anchor.contentHash) at = floor - 1;
+    } else if (at === null && !start.id && view.role(floor)) {
+      if (changed === floor ? view.tailHash(floor) === anchor.tailHash : view.contentHash(floor) === anchor.contentHash) at = floor;
+    }
+    if (at === null || at === floor && turns.snapshotMatches(anchor, view, Infinity)) return;
+    return track(Object.assign({}, start, { anchor: turns.anchorOf(view, at), id: stable(chat, raw[at]) }), raw);
+  }
+
+  function latestReply(kit, canRead) {
+    var raw = kit.rawChat(), v = turns.createChatView(raw, kit.cleanText), floor = v.lastAssistant();
+    if (floor < 0 || canRead && !canRead('chat:/' + floor) || !v.text(floor).trim()) return null;
+    var chat = modules.agentKernel.chatOwner(kit.context()).key;
+    var anchor = turns.anchorOf(v, floor), id = stable(chat, raw[floor]);
+    return { id: id, anchor: anchor, text: v.text(floor), stamp: stamp(chat, raw[floor], anchor) };
+  }
+
+  /* 重开时一次索引原记录。按位置重定位时要同时匹配前文，按内容迁移则要求来源和记录都唯一。 */
+  function indexReplies(rows, view) {
+    var places = new Map(), bodies = new Map(), counts;
+    rows.forEach(function (r) {
+      var a = r.anchors && r.anchors[0];
+      if (!r.reply || !a) return;
+      var slot = r.reply + '/' + a.floor + '/' + a.tailHash, body = r.reply + '/' + a.contentHash;
+      if (!places.has(slot)) places.set(slot, []);
+      places.get(slot).push(r);
+      bodies.set(body, bodies.has(body) ? null : r.id);
+    });
+    return function find(context, anchor, revision) {
+      var slot = context + '/' + anchor.floor + '/' + anchor.tailHash;
+      var hits = (places.get(slot) || []).filter(function (r) {
+        return revision || r.anchors[0].contentHash === anchor.contentHash;
+      });
+      if (hits.length) return hits.length === 1 ? hits[0].id : null;
+      var moved = bodies.get(context + '/' + anchor.contentHash);
+      if (!moved) return null;
+      if (!counts) {
+        counts = new Map();
+        view.visible.forEach(function (i) {
+          var h = view.contentHash(i);
+          counts.set(h, (counts.get(h) || 0) + 1);
+        });
+      }
+      return counts.get(anchor.contentHash) === 1 ? moved : null;
+    };
+  }
+
+  function createReplySegments(kit, write) {
+    var ids = new WeakMap();
+    /* 生成记录时把正文版本与身份分开。先核对前文，再按可唯一定位的正文处理删楼。 */
+    function identity(msg, chat, path, anchor, context, revision, find, runId) {
+      var id = stable(chat, msg);
+      if (id) return { id: id };
+      var known = ids.get(msg);
+      if (!known) { known = new Map(); ids.set(msg, known); }
+      var scope = chat + '/' + path;
+      id = known.get(scope);
+      if (!id) {
+        id = find(context, anchor, revision) || 'reply-' + hash([chat, anchor, runId]);
+        known.set(scope, id);
+      }
+      return { id: id, reply: context };
+    }
+
+    /* 重开只处理显式选择补记的本地分段步骤，不重放宿主事件，不运行别的包。 */
+    return async function save(path, old, step, value, ctx, ops) {
+      var t = ctx.trigger, chat = ctx.chat.key, view = ops.view, raw = kit.rawChat();
+      if (ops.dryRun) return write(path, old || '', ctx, ops);
+      var start = locate(ops.replyStart, chat, raw, view), catchUp = step.catchUp === true;
+      if (catchUp && (t.on !== 'chat_open' || start === null)) return { changed: false, skipped: '无法确认补记起点' };
+      // 起点不明时不猜测补记范围。迟到的收楼也不能倒收原起点及以前的楼。
+      var limit = start === null && ops.replyStart && ops.replyStart.anchor ? ops.replyStart.anchor.floor : start;
+      var manual = t.on === 'manual';
+      var floors = catchUp ? view.visible.filter(function (i) { return i > start; }) : [manual ? view.lastAssistant() : t.floor];
+      if (manual && floors[0] < 0) return { ok: false, reason: '暂时没有可记录的回复' };
+      var rows = (old || '').split(/\r?\n/).filter(Boolean).map(JSON.parse);
+      var index = new Map(rows.map(function (r, i) { return [r.id, i]; })), pending = new Map();
+      var lookup;
+      function find(context, anchor, revision) {
+        if (!lookup) lookup = indexReplies(rows, view);
+        return lookup(context, anchor, revision);
+      }
+      var prior = -1, sources = [];
+      for (var floor of floors) {
+        if (view.role(floor) === 'user') { prior = floor; continue; }
+        var msg = raw[floor];
+        if (!msg || view.role(floor) !== 'assistant' || !view.text(floor).trim()) continue;
+        var user = manual ? -1 : catchUp ? prior : t.userFloor;
+        if (user < 0 && (!catchUp || prior === -1)) {
+          user = view.previousVisible(floor);
+          while (user >= 0 && view.role(user) !== 'user') user = view.previousVisible(user);
+          if (catchUp) prior = user < 0 ? -2 : user;
+        }
+        var anchor = turns.anchorOf(view, floor), context = hash([chat, msg.name || '', view.contentHash(user)]);
+        if (catchUp && (ops.replyStart.partial || []).includes(stamp(chat, msg, anchor))) continue;
+        var revise = t.on === 'message_changed' || ['regenerate','continue','swipe'].includes(t.type);
+        var row = identity(msg, chat, path, anchor, context, revise, find, ops.runId);
+        var at = index.get(row.id);
+        if (at === undefined && (t.on === 'message_changed' || !manual && limit !== null && floor <= limit)) continue;
+        sources.push({ anchor: anchor, id: stable(chat, msg) });
+        row.anchors = [anchor];
+        row.text = catchUp ? view.text(floor) : value;
+        if (at === undefined) { index.set(row.id, rows.length); rows.push(row); }
+        else rows[at] = row;
+        pending.set(row.id, Object.assign({}, anchor, { kind: 'segment', anchors: row.anchors, path: path, segmentId: row.id, by: 'reply' }));
+      }
+      if (!pending.size) return { changed: false };
+      var text = rows.map(function (r) { return JSON.stringify(r); }).join('\n') + '\n';
+      if (text !== old) await write(path, text, ctx, ops, function () {
+        var live = kit.rawChat(), current = turns.createChatView(live, kit.cleanText);
+        for (var source of sources) {
+          var floor = source.anchor.floor;
+          if (!turns.snapshotMatches(source.anchor, current, Infinity) || stable(chat, live[floor]) !== source.id) {
+            throw Object.assign(new Error('回复已被替换，跳过旧版本。'), { name: 'StaleFloorError', floor: floor, noReplay: true });
+          }
+        }
+        if (manual && ctx.input && ctx.input.replyStamp) {
+          var latest = latestReply(kit);
+          if (!latest || latest.stamp !== ctx.input.replyStamp) throw new Error('待记录的回复已变动，请重新核对。');
+        }
+      }, old);
+      /* 正文已落盘但台账未完成时，重试只补索引。相同事件零次业务写入。 */
+      var ledger = ops.ledger || [], next = ledger.map(function (r) {
+        if (r.kind !== 'segment' || r.path !== path || !pending.has(r.segmentId)) return r;
+        var current = pending.get(r.segmentId);
+        pending.delete(r.segmentId);
+        return current;
+      }).concat(Array.from(pending.values()));
+      if (ops.saveLedger && JSON.stringify(ledger) !== JSON.stringify(next)) {
+        await ops.saveLedger(next);
+        ledger.splice(0, ledger.length, ...next);
+      }
+      return { changed: text !== old };
+    };
+  }
+
+  modules.replyId = stable;
+  modules.replyStamp = stamp;
+  modules.latestReply = latestReply;
+  modules.replyBoundary = boundary;
+  modules.moveReplyBoundary = moveBoundary;
+  modules.replyBoundaryMatches = function (start, chat) { return start && start.chat === hash(chat); };
+  modules.createReplySegments = createReplySegments;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+;
 /* ==== Reader-III 模块：src/agent/skill-steps.js ==== */
 (function (root) {
   'use strict';
@@ -23668,9 +25082,9 @@
       return execute(def,Object.assign({path:parsed.canonical},args),ctx,ops,true);
     }
     function read(path,ctx,ops) { return vfsOp('read',path,'read',ctx,ops,{},function(a){return vfs.readText(a.path);}); }
-    function write(path,text,ctx,ops,guard) {
+    function write(path,text,ctx,ops,guard,expected) {
       return vfsOp('write',path,'write',ctx,ops,{content:str(text)},function(a,tc){
-        return vfs.write(a.path,a.content,tc.run,function(){check(ops);if(guard)guard();});
+        return vfs.write(a.path,a.content,tc.run,function(){check(ops);if(guard)guard();},expected);
       });
     }
     function remove(path,ctx,ops) { return vfsOp('remove',path,'danger',ctx,ops,{},function(a,tc){return vfs.remove(a.path,tc.run,function(){check(ops);});}); }
@@ -23780,6 +25194,7 @@
       if(!Array.isArray(list))list=[list]; var v=ops.view || view();
       return list.map(function(f){return modules.skillTurns.anchorOf(v,Number(obj(f)?f.floor:f));}).filter(function(a){return a && a.floor>=0;});
     }
+    var saveReply=modules.createReplySegments(kit,write);
     async function saveMark(kind,refs,extra,ctx,ops) {
       if(!refs.length || ops.dryRun)return;
       var record=Object.assign({},refs[refs.length-1],{kind:kind,anchors:refs},extra);
@@ -23792,6 +25207,7 @@
     async function fileStep(s,ctx,ops) {
       var path=s.path + (s.pointer?'#'+s.pointer:''), val=s.text!==undefined?s.text:s.value!==undefined?s.value:s.content;
       var mode=s.mode || 'replace', old=mode==='replace'?null:await read(path,ctx,ops), value;
+      if(mode==='segment' && s.by==='reply')return saveReply(path,old,s,str(val),ctx,ops);
       if(mode==='append')value=(old || '')+str(val);
       else if(mode==='jsonl')value=(old?old.replace(/\n?$/,'\n'):'')+JSON.stringify(val)+'\n';
       else if(mode==='json_merge')value=JSON.stringify(merge(old?JSON.parse(old):{},val));
@@ -24020,6 +25436,12 @@
   function clone(value) { return value == null ? value : JSON.parse(JSON.stringify(value)); }
   function object(value) { return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; }
   function n(value, min, max, fallback) { return Math.max(min, Math.min(max, Math.trunc(Number(value) || fallback))); }
+  /* 手动和自动任务的试跑都绑定执行时的包内容及入口。 */
+  modules.skillPackageHash = function (item) { return modules.hashText(JSON.stringify(item.files)); };
+  modules.isSkillTrial = function (run, item, hook) {
+    return !!(run && item && run.dryRun && run.name === item.name && run.hook === hook &&
+      run.packageHash === modules.skillPackageHash(item));
+  };
   function createSkillRuntime(deps) {
     var kit = deps.kit, host = deps.env.host, turns = modules.skillTurns, steps = modules.createSkillSteps(deps);
     var listeners = new Map(), waiting = new Map(), marks = new Map(), deposits = new Map(), requests = new Map();
@@ -24036,7 +25458,12 @@
       return Object.assign({}, defaults, bag && bag.reader_iii && bag.reader_iii.skills || kit.localRead(CONFIG, {}));
     }
     function saveSettings(patch) {
-      var cfg = Object.assign(settings(), patch), ctx = kit.context() || {};
+      var prior = settings(), cfg = Object.assign({}, prior, patch), ctx = kit.context() || {};
+      if (prior.paused && !cfg.paused) cfg.replyEpoch = (prior.replyEpoch || 0) + 1;
+      Object.keys(object(prior.pauses)).forEach(function (name) {
+        if (!prior.pauses[name] || object(cfg.pauses)[name]) return;
+        cfg.replyEpochs = setFlag(cfg.replyEpochs, name, (object(prior.replyEpochs)[name] || 0) + 1);
+      });
       cfg.concurrency = n(cfg.concurrency, 1, 100, 2); cfg.timeoutMs = n(cfg.timeoutMs, 1, 600000, 60000);
       cfg.keepRuns = n(cfg.keepRuns, 1, 1000, 20);
       kit.localWrite(CONFIG, cfg);
@@ -24044,6 +25471,7 @@
         ctx.extensionSettings.reader_iii = Object.assign({}, ctx.extensionSettings.reader_iii, { skills: cfg });
         if (ctx.saveSettingsDebounced) ctx.saveSettingsDebounced();
       }
+      if (prior.replyEpoch !== cfg.replyEpoch || prior.replyEpochs !== cfg.replyEpochs) resumeBoundaries(cfg);
       if (scheduler) {
         if (cfg.paused) scheduler.cancelWhere(function () { return true; }, 'paused');
         scheduler.pump();
@@ -24052,6 +25480,25 @@
       return cfg;
     }
     function chatConfig() { return object(kit.readChatValue(CHAT)); }
+    function replyEpoch(cfg, name) {
+      return (cfg.replyEpoch || 0) + '/' + (object(cfg.replyEpochs)[name] || 0);
+    }
+    function replyStart(cfg, name) {
+      var start = modules.replyBoundary(key(), kit.rawChat(), view());
+      start.epoch = replyEpoch(cfg, name);
+      return start;
+    }
+    /* 包或总开关恢复时，其他聊天在下次打开时再确定新的起点，不回放暂停期间的内容。 */
+    function resumeBoundaries(cfg) {
+      var chat = chatConfig(), starts = object(chat.replyStarts), changed = false;
+      Object.keys(starts).forEach(function (name) {
+        if (!object(chat.enabled)[name] || !modules.replyBoundaryMatches(starts[name], key())) return;
+        if (starts[name].epoch === replyEpoch(cfg, name)) return;
+        starts[name] = replyStart(cfg, name);
+        changed = true;
+      });
+      if (changed) kit.writeChatValue(CHAT, chat);
+    }
     function on(event, fn) {
       var group = listeners.get(event) || new Set(); listeners.set(event, group); group.add(fn);
       return function () { group.delete(fn); };
@@ -24067,6 +25514,8 @@
     function effective(item) {
       var cfg = settings(), name = item.name, card = owner().owner, chat = chatConfig();
       var global = object(cfg.enabled)[name], cardValue = object(object(cfg.cards)[card])[name], chatValue = object(chat.enabled)[name];
+      var start = object(chat.replyStarts)[name];
+      if (start && !modules.replyBoundaryMatches(start, key())) chatValue = null;
       var paused = !!object(cfg.pauses)[name], saved = object(object(cfg.settings)[name]), result = {};
       (item.manifest.settings || []).forEach(function (row) { result[row.key] = row.default; });
       Object.assign(result, saved, object(object(chat.settings)[name]));
@@ -24153,6 +25602,12 @@
       if (item.code && item.code.enable) { await item.code.enable(level, value); refresh(); return status(name); }
       var cfg = settings(), who = owner(), chat = chatConfig();
       if (level === 'chat') {
+        var catchUp = (item.manifest.hooks || []).some(function (h) {
+          return h.on === 'chat_open' && (h.steps || []).some(function (s) { return s.by === 'reply' && s.catchUp; });
+        });
+        if (catchUp && value && effective(item).levels.chat !== true) {
+          chat.replyStarts = setFlag(chat.replyStarts, name, replyStart(cfg, name));
+        } else if (chat.replyStarts && value == null) chat.replyStarts = setFlag(chat.replyStarts, name, null);
         chat.enabled = setFlag(chat.enabled, name, value);
         await kit.writeChatValue(CHAT, chat);
       } else if (level === 'card') {
@@ -24193,6 +25648,9 @@
       return status(name);
     }
     function hasHook(on) { return !!(hookMap.get(on) || []).length; }
+    function registered(name, spec) {
+      return (hookMap.get(spec.on) || []).some(function (r) { return r.name === name && r.spec === spec; });
+    }
     function refresh() {
       if (!packages || destroyed) return;
       var all = [], arms = [], nextSlots = new Map(), cfg = settings();
@@ -24227,6 +25685,10 @@
       });
       appliedSlots.forEach(function (old, full) { if (!nextSlots.has(full) && old.prompt) old.prompt.registerSlot(full, null); });
       appliedSlots = nextSlots;
+      /* 停用和替换包时同时撤下已排队、尚在等确认的旧钩子。手动操作及自管调度不受影响。 */
+      if (scheduler) scheduler.cancelWhere(function (t) {
+        return t.opts.auto && !codeHook(t.name, t.spec.id) && !registered(t.name, t.spec);
+      }, 'disabled');
       if (bus) bus.refresh(all, arms);
       try { if (hasHook('before_prompt')) host.localStorage.setItem(PRELOAD, '1'); else if (!loadingPackages) host.localStorage.removeItem(PRELOAD); } catch (_) {}
       tell('change', {});
@@ -24370,7 +25832,7 @@
       }
       var cfg = effective(item);
       var ops = { signal: signal, check: check, dryRun: dry, runId: task.id, files: item.files, manifest: item.manifest, stack: opts.stack,
-        anchor: v.anchor, view: v.view, promptChat: detail.chat, ownWrite: originGuard, ownRequest: ownRequest, markOwn: markOwn, inbox: task.inbox,
+        anchor: v.anchor, view: v.view, replyStart: object(chatConfig().replyStarts)[name], promptChat: detail.chat, ownWrite: originGuard, ownRequest: ownRequest, markOwn: markOwn, inbox: task.inbox,
         blocking: task.spec.mode === 'blocking', confirm: function (d) { return confirm(d, name, signal); } };
       check();
       if (!dry) await claim(item, store, ops);
@@ -24400,6 +25862,7 @@
       var store = p.store, v = p.v, ops = p.ops, ctx = p.ctx, who = p.who;
       var record = { id: task.id, name: name, hook: task.spec.id, on: detail.on, floor: v.floor, anchor: v.anchor, startedAt: Date.now(),
         dryRun: dry, steps: [], writes: [], events: [], status: 'running' };
+      if (dry) record.packageHash = modules.skillPackageHash(item);
       var journal = deps.journal.begin({ title: name + ' · ' + task.spec.id, chat: kit.chatKey() });
       journal.fieldSnapshots = true;
       function log(event) {
@@ -24502,16 +25965,39 @@
       }
       return result;
     }
+    /* 被明确中止的正文不能在重开时被误作漏收。只保存该版本的短指纹。 */
+    function rememberPartial(floor) {
+      var chat = chatConfig(), starts = object(chat.replyStarts), changed = false;
+      if (!Object.keys(starts).length || !Number.isInteger(floor)) return;
+      var v = view();
+      if (v.role(floor) !== 'assistant') return;
+      var stamp = modules.replyStamp(key(), kit.rawChat()[floor], turns.anchorOf(v, floor));
+      Object.keys(starts).forEach(function (name) {
+        var start = starts[name];
+        if (!modules.replyBoundaryMatches(start, key()) || !object(chat.enabled)[name]) return;
+        if (!start.partial) start.partial = [];
+        if (start.partial.includes(stamp)) return;
+        start.partial.push(stamp);
+        changed = true;
+      });
+      if (changed) kit.writeChatValue(CHAT, chat);
+    }
     async function dispatch(on, detail) {
       var rows = hookMap.get(on);
       if (!rows || !rows.length || origin.has(key())) return;
       detail = Object.assign({ on: on, type: 'normal' }, detail);
-      if (detail.dryRun || detail.auxiliary || detail.partial) return;
+      if (detail.dryRun || detail.auxiliary) return;
+      if (detail.partial) {
+        if (on === 'after_reply') rememberPartial(detail.floor);
+        return;
+      }
       // Skill 自己的模型请求在途时，宿主里冒出来的非正文生成（quiet 等）多半就是它：不再派发，免得自己触发自己。
       if (requests.has(key()) && !modules.isSkillStoryType(detail.type) && on !== 'event' && on !== 'manual') return;
-      var info = chatView(detail), parallel = [];
+      var info = chatView(detail), parallel = [], generation = epoch, chat = key();
       for (var r of ordered(rows)) {
+        if (generation !== epoch || chat !== key()) break;
         var h = r.spec;
+        if (!registered(r.name, h)) continue;
         if (!(h.types ? h.types.includes(detail.type) : modules.isSkillStoryType(detail.type) || on === 'greeting' && detail.type === 'first_message')) continue;
         if (on === 'event' && h.event !== detail.event || on === 'schedule' && (h.intervalMs || 0) !== (detail.intervalMs || 0)) continue;
         // `per` 决定 every 的计数口径。楼层型钩子按可见消息计数，round 只在一轮的首个 AI 回复上计数。
@@ -24519,23 +26005,30 @@
         if ((h.every || 1) > 1 && (!count || count % h.every)) continue;
         var markKey = key() + '/' + r.name + '/' + h.id, signature;
         if (on === 'after_reply' || on === 'schedule' && !detail.intervalMs) {
-          signature = h.per === 'round' ? String(info.trigger.round) : JSON.stringify(info.anchor);
+          signature = h.per === 'round' ? String(info.trigger.round) :
+            JSON.stringify([info.anchor, modules.replyId(chat, kit.rawChat()[info.floor])]);
           // 同一回合后来的楼（群聊多角色连发）：还在去抖里等着的那一轮换成最新的触发楼层，整回合仍只跑一次。
           if (marks.get(markKey) === signature && !(h.per === 'round' && scheduler.sleeping(r.name, h.id))) continue;
           marks.set(markKey, signature);
         }
-        var promise = run(r.name, h.id, detail.data, { auto: true, detail: detail }).catch((function (row, mark) {
+        var promise = run(r.name, h.id, detail.data, { auto: true, detail: detail }).catch((function (row, mark, signature) {
           return function (e) {
+            if (destroyed || generation !== epoch || chat !== key()) return;
+            if (signature !== undefined && marks.get(mark) === signature) marks.delete(mark);
             // 落盘前发现这一楼在运行途中被改写：这次作废，等改写的一方写完再按新内容排一次。
             if (e && e.name === 'StaleFloorError' && !destroyed) {
-              marks.delete(mark);
-              var again = setTimeout(function () { if (!destroyed) dispatch(on, Object.assign({}, detail, { floor: e.floor })); }, Math.max(300, row.spec.debounceMs || 0));
+              if (e.noReplay) return;
+              var again = setTimeout(function () {
+                if (!destroyed && generation === epoch && chat === key() && registered(row.name, row.spec)) {
+                  dispatch(on, Object.assign({}, detail, { floor: e.floor }));
+                }
+              }, Math.max(300, row.spec.debounceMs || 0));
               if (again && again.unref) again.unref();
               return;
             }
             deps.env.console.warn('[ReaderIII] Skill ' + on, e);
           };
-        })(r, markKey));
+        })(r, markKey, signature));
         if (h.mode === 'background') continue;
         if (h.parallel) parallel.push(promise); else await promise;
       }
@@ -24615,12 +26108,22 @@
       scheduler.cancelWhere(function () { return true; }, 'chat');
       waiting.forEach(function (w) { w.resolve('deny'); });
       marks.clear(); deposits.clear(); history.clear(); completed.clear(); claims.clear(); ownFloors.clear();
+      resumeBoundaries(settings());
       refresh();
       await dispatch('chat_open', {});
     }
-    async function reconcile(reason) {
+    async function reconcile(reason, floor) {
       if (!hookMap.size) return;
-      var who = owner(), v = view();
+      var who = owner(), v = view(), chat = chatConfig(), starts = object(chat.replyStarts), changed = false;
+      Object.keys(starts).forEach(function (name) {
+        if (!object(chat.enabled)[name]) return;
+        var next = modules.moveReplyBoundary(starts[name], who.key, kit.rawChat(), v, reason, floor);
+        if (next) { starts[name] = next; changed = true; }
+      });
+      if (changed) {
+        await kit.writeChatValue(CHAT, chat);
+        if (key() !== who.key) return;
+      }
       for (var item of packages.list()) {
         if (!item.manifest.anchors || !effective(item).enabled || item.error) continue;
         var policy = item.manifest.anchors.orphan || item.manifest.anchors;
@@ -24674,7 +26177,7 @@
     bus = modules.createSkillEvents(deps, { dispatch: dispatch, hasHook: hasHook, ownEvent: ownEvent,
       stopBlocking: stopBlocking, changeChat: changeChat, reconcile: reconcile, arm: arm, hold: hold });
     function start() {
-      if (!ready) ready = packages.scan().finally(function () { loadingPackages = false; refresh(); }).then(function () { return dispatch('chat_open', {}); });
+      if (!ready) ready = packages.scan().finally(function () { loadingPackages = false; resumeBoundaries(settings()); refresh(); }).then(function () { return dispatch('chat_open', {}); });
       return ready;
     }
     /* 代码型包可以自带数据视图（可以只给公开投影）。 */
@@ -31180,6 +32683,7 @@
     agent = modules.createAgent(env, llm, kit, memory, {
       history: history, registry: registry, vfs: vfs, journal: journal, connectors: connectors, settingsIo: settingsIo, apiTier: legacy.apiTier,
       requestMoreRounds: function (request) { return ui ? ui.requestMoreRounds(request) : 0; },
+      skillRuntime: function () { return runtime; },
       packState: function (name) {
         var status = runtime && runtime.status(name);
         return status ? { enabled: status.enabled, panel: panelState(name) } : null;

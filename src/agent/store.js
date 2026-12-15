@@ -134,7 +134,7 @@
     }
 
     /* 写入前调用：同一轮里同一路径只留第一份镜像，撤销回到这一轮开始前的样子。 */
-    async function capture(run, path, before) {
+    async function capture(run, path, before, uid) {
       if (!run || run.seen[path]) return;
       var index = run.changes;
       run.seen[path] = run.id + ':' + String(index).padStart(4, '0');
@@ -142,7 +142,7 @@
       var tooLarge = typeof before === 'string' && before.length > MAX_IMAGE;
       await store.put('changes', run.seen[path], {
         runId: run.id, seq: index, path: path, existed: before !== null && before !== undefined,
-        before: tooLarge ? null : before, tooLarge: tooLarge, afterHash: null, at: Date.now()
+        before: tooLarge ? null : before, tooLarge: tooLarge, uid: uid, afterHash: null, at: Date.now()
       });
       if (index === 0) await persist(run);
     }
@@ -161,7 +161,13 @@
         else await persist(run);
         return;
       }
+      if (run.watchPath === path) {
+        run.lastWrite = after;
+        /* 小型窗口布局保留写后值，跨刷新后仍可逐字段比较。正文只存哈希。 */
+        if (run.tracking) record.layout = typeof after === 'string' && after.length <= MAX_IMAGE ? after : null;
+      }
       record.afterHash = after === null || after === undefined ? '' : modules.hashText(after);
+      if (run.tracking) run.lastReceipt = { path: path, hash: record.afterHash };
       await store.put('changes', run.seen[path], record);
     }
 
@@ -183,9 +189,42 @@
       return runs.slice(0, limit || KEEP_RUNS);
     }
 
+    function change(run, path) {
+      var key = run && run.seen[path];
+      return key ? store.get('changes', key) : null;
+    }
+
+    /* 只用于已逐字段核对的外部修改。撤销也应保留这些字段。 */
+    async function rebase(run, path, before, current) {
+      var row = await change(run, path);
+      if (!row || row.tooLarge || before.length > MAX_IMAGE || row.afterHash !== modules.hashText(run.lastWrite)) return false;
+      await store.put('changes', run.seen[path], Object.assign({}, row, { before: before, afterHash: modules.hashText(current), layout: current }));
+      run.lastWrite = current;
+      return true;
+    }
+
     async function changes(runId) {
       var rows = (await store.all('changes', runId + ':')) || [];
       return rows.filter(function (row) { return row && row.runId === runId; }).sort(function (left, right) { return left.seq - right.seq; });
+    }
+
+    /* 仅续接同一聊天的中断任务。复用首份写前镜像，让续做和原操作可以一起撤销。 */
+    async function reopen(runId, chat, read, windowTask) {
+      var row = await store.get('runs', runId);
+      if (!row) return null;
+      if (row.chat !== chat || row.undone || row.status === 'done') return { conflict: true };
+      var list = await changes(runId);
+      var run = Object.assign({}, row, { seen: {}, status: 'running', endedAt: 0, changes: list.length });
+      for (var change of list) {
+        var value = await read(change.path);
+        if (change.tooLarge || !change.afterHash || value == null) return { conflict: true };
+        var layout = windowTask && change.path === 'assistant:/ui.json';
+        var last = layout && change.layout || value;
+        if (modules.hashText(last) !== change.afterHash) return { conflict: true };
+        run.seen[change.path] = runId + ':' + String(change.seq).padStart(4, '0');
+        if (layout) run.lastWrite = last;
+      }
+      return run;
     }
 
     async function prune() {
@@ -221,7 +260,7 @@
             report.conflicts.push({ path: item.path, reason: '这之后内容又被改过' });
             continue;
           }
-          await io.restore(item.path, item.existed ? item.before : null);
+          await io.restore(item.path, item.existed ? item.before : null, item.uid == null ? undefined : { uid: item.uid, text: current });
           report.restored.push(item.path);
         } catch (error) {
           report.conflicts.push({ path: item.path, reason: String(error && error.message || error).slice(0, 160) });
@@ -232,7 +271,7 @@
       return report;
     }
 
-    return { begin: begin, capture: capture, settle: settle, note: note, end: end, list: list, changes: changes, undo: undo };
+    return { begin: begin, reopen: reopen, capture: capture, settle: settle, note: note, end: end, list: list, change: change, rebase: rebase, changes: changes, undo: undo };
   }
 
   /*

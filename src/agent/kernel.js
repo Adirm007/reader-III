@@ -115,7 +115,9 @@
 
   /* 响应里明确报告的用量。上下文估算另算，缺数的响应计入分母，绝不按零消耗展示。 */
   function createUsageMeter() {
-    function empty() { return { responses: 0, reported: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }; }
+    function empty() {
+      return { responses: 0, reported: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadReported: 0, cacheWriteReported: 0 };
+    }
     var total = empty(), stages = {}, attempts = 0, estimatedInput = 0;
     function mainAttempt(tokens) {
       attempts++;
@@ -124,8 +126,8 @@
     function count(n) { return Number.isSafeInteger(n) && n >= 0 ? n : null; }
     function record(stage, data) {
       var raw = data || {}, details = raw.prompt_tokens_details || raw.input_tokens_details || {};
-      var cached = count(details.cached_tokens) || count(raw.cachedContentTokenCount) || count(raw.cache_read_input_tokens) || 0;
-      var created = count(raw.cache_creation_input_tokens) || 0;
+      var cached = count(details.cached_tokens) ?? count(raw.cachedContentTokenCount) ?? count(raw.cache_read_input_tokens);
+      var created = count(raw.cache_creation_input_tokens);
       var input = count(raw.prompt_tokens), output = count(raw.completion_tokens);
       if (input == null && count(raw.promptTokenCount) != null) {
         input = raw.promptTokenCount;
@@ -133,7 +135,7 @@
         if (output != null) output += count(raw.thoughtsTokenCount) || 0;
       } else if (input == null && count(raw.input_tokens) != null) {
         /* 分列缓存的协议，input_tokens 只含普通输入。其他协议的 cached_tokens 是输入的一部分。 */
-        input = raw.input_tokens + (count(raw.cache_read_input_tokens) || 0) + created;
+        input = raw.input_tokens + (count(raw.cache_read_input_tokens) || 0) + (created || 0);
         output = count(raw.output_tokens);
       }
       if (!stages[stage]) stages[stage] = empty();
@@ -142,7 +144,8 @@
         if (input == null || output == null) return;
         row.reported++;
         row.input += input; row.output += output;
-        row.cacheRead += cached; row.cacheWrite += created;
+        if (cached != null) { row.cacheRead += cached; row.cacheReadReported++; }
+        if (created != null) { row.cacheWrite += created; row.cacheWriteReported++; }
       });
     }
     function snapshot() {

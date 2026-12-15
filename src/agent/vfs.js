@@ -150,10 +150,10 @@
     }
 
     /* 原文；不存在时返回 null。带 JSON 指针时返回那棵子树（字符串叶子原样返回，其余为 JSON）。 */
-    async function readText(path) {
+    async function readText(path, identity) {
       var parsed = parsePath(path), target = provider(parsed);
       if (typeof target.read !== 'function') throw new Error(parsed.mount + ': 不能读取');
-      var text = await target.read(parsed.segs);
+      var text = await target.read(parsed.segs, identity);
       if (text === null || text === undefined) return null;
       if (!parsed.pointer) return String(text);
       var doc;
@@ -197,11 +197,27 @@
     }
 
     /* 保存失败的宿主也可能写进了一部分。已有镜像时照常回读，保留真实改动及冲突检测。 */
-    async function applyChange(parsed, target, run, checkContext, recordPath, original, mutation, expected, leaf) {
-      if (journal && run) await journal.capture(run, recordPath, original == null ? null : original);
-      if (checkContext) checkContext();
-      var failure;
-      try { await mutation(); } catch (error) { failure = error; }
+    async function applyChange(parsed, target, run, checkContext, recordPath, original, mutation, expected, leaf, expectedSource) {
+      var fresh = journal && run && !run.seen[recordPath];
+      if (journal && run) await journal.capture(run, recordPath, original == null ? null : original, expectedSource?.uid);
+      /* 等待写前镜像期间也可能切换状态。尚未提交时只撤下这次新建的空镜像。 */
+      function verifySource(current, uid) {
+        compareSource(current, expectedSource, uid);
+        if (checkContext) checkContext();
+      }
+      var failure, started = false;
+      try {
+        if (expectedSource !== undefined) verifySource(await target.read(parsed.segs));
+        else if (checkContext) checkContext();
+        started = true;
+        await mutation(expectedSource !== undefined ? verifySource : undefined);
+      } catch (error) {
+        if (!started || error && error.code === 'source_changed') {
+          if (fresh) await journal.settle(run, recordPath, original, true);
+          throw error;
+        }
+        failure = error;
+      }
       var verified = !!(run || checkContext || expected == null) && typeof target.read === 'function';
       var after;
       try { after = verified ? await target.read(parsed.segs) : expected; }
@@ -219,9 +235,19 @@
       return { verified: verified, after: after };
     }
 
-    async function writeRaw(parsed, target, text, run, checkContext) {
+    /* 定点写入同时校验正文与宿主条目标识。只有宿主的更新回调能核对实际提交的 uid。 */
+    function compareSource(actual, expected, uid) {
+      var identified = expected && typeof expected === 'object';
+      var text = identified ? expected.text : expected;
+      if (text !== undefined && actual !== text || identified && uid != null && expected.uid != null && uid !== expected.uid) {
+        throw Object.assign(new Error('内容已被其他操作修改，保留了最新内容。'), { code: 'source_changed' });
+      }
+    }
+
+    async function writeRaw(parsed, target, text, run, checkContext, expectedSource) {
       var basePath = parsed.mount + ':/' + parsed.segs.map(enc).join('/');
       var before = typeof target.read === 'function' ? await target.read(parsed.segs) : null;
+      compareSource(before, expectedSource);
       var next = text;
       if (parsed.pointer) {
         var doc;
@@ -252,18 +278,18 @@
       var recordPath = leaf ? parsed.canonical : basePath;
       var original = leaf ? (existing.found ? String(existing.value) : null) : before;
       var saved = await applyChange(parsed, target, run, checkContext, recordPath, original,
-        function () { return target.write(parsed.segs, next); }, next, leaf);
+        function (verify) { return target.write(parsed.segs, next, verify); }, next, leaf, expectedSource);
       if (saved.verified && !matchesWrite(target, parsed, next, saved.after)) throw mismatch(parsed.canonical, before === saved.after);
       return { path: parsed.canonical, created: before === null || before === undefined, chars: String(text).length, verified: saved.verified };
     }
 
-    async function write(path, text, run, checkContext) {
+    async function write(path, text, run, checkContext, expectedSource) {
       var parsed = parsePath(path), target = provider(parsed);
       if (target.readonly || typeof target.write !== 'function') throw new Error(parsed.mount + ': 是只读的');
-      return writeRaw(parsed, target, String(text == null ? '' : text), run, checkContext);
+      return writeRaw(parsed, target, String(text == null ? '' : text), run, checkContext, expectedSource);
     }
 
-    async function remove(path, run, checkContext) {
+    async function remove(path, run, checkContext, expectedSource) {
       var parsed = parsePath(path), target = provider(parsed);
       if (parsed.pointer) {
         var before = await target.read(parsed.segs);
@@ -273,7 +299,7 @@
         pointerSet(doc, parsed.pointer, undefined, true);
         var basePath = parsed.mount + ':/' + parsed.segs.map(enc).join('/');
         var after = (await applyChange(parsed, target, run, checkContext, basePath, before,
-          function () { return target.write(parsed.segs, JSON.stringify(doc, null, 1)); }, null)).after;
+          function () { return target.write(parsed.segs, JSON.stringify(doc, null, 1)); }, null, false, expectedSource)).after;
         if (after == null || !sameValue(doc, JSON.parse(after), false)) throw mismatch(parsed.canonical, before === after);
         return { path: parsed.canonical, removed: true, verified: true };
       }
@@ -281,13 +307,13 @@
       var old = typeof target.read === 'function' ? await target.read(parsed.segs) : null;
       if (old === null || old === undefined) throw new Error('没有这个文件：' + path);
       var remaining = (await applyChange(parsed, target, run, checkContext, parsed.canonical, old,
-        function () { return target.remove(parsed.segs); }, null)).after;
+        function () { return target.remove(parsed.segs); }, null, false, expectedSource)).after;
       if (remaining != null) throw mismatch(parsed.canonical, old === remaining);
       return { path: parsed.canonical, removed: true, verified: true };
     }
 
     /* 精确替换。old 必须在文件里恰好出现一次（all=true 时替换全部）。 */
-    async function edit(path, oldText, newText, all, run) {
+    async function edit(path, oldText, newText, all, run, expectedSource, checkContext) {
       var text = await readText(path);
       if (text === null) throw new Error('没有这个文件：' + path + '。新建请用 write。');
       var needle = String(oldText == null ? '' : oldText);
@@ -300,7 +326,7 @@
       }
       if (count > 1 && !all) throw new Error('要替换的原文出现了 ' + count + ' 次。多带一些上下文让它唯一，或者加 all=true 全部替换。');
       var next = all ? text.split(needle).join(String(newText == null ? '' : newText)) : text.replace(needle, function () { return String(newText == null ? '' : newText); });
-      var outcome = await write(path, next, run);
+      var outcome = await write(path, next, run, checkContext, expectedSource);
       outcome.replaced = all ? count : 1;
       return outcome;
     }
@@ -460,6 +486,7 @@
   modules.vfsNumbered = numbered;
   modules.vfsEnc = enc;
   modules.vfsDec = dec;
+  modules.sameVfsValue = sameValue;
   modules.parseVfsPath = parsePath;
   modules.createVfs = createVfs;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

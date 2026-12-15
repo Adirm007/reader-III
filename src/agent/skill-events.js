@@ -44,7 +44,10 @@
       if (aux() || runtime.ownEvent()) return;
       seenFloor = Number(floor);
       var stream = (deps.kit.context() || {}).streamingProcessor;
-      if (stream && (stream.isStopped && stream.abortController && stream.abortController.signal.aborted)) { partial = true; return; }
+      if (stream && stream.isStopped && stream.abortController && stream.abortController.signal.aborted) {
+        partial = true;
+        return send('after_reply', { floor: floor, type: type || currentType(), partial: true });
+      }
       var detail = { type: type || currentType(), floor: floor };
       if (type === 'first_message') await send('greeting', detail);
       await send('after_reply', detail);
@@ -70,7 +73,7 @@
     ['MESSAGE_UPDATED','MESSAGE_DELETED','MESSAGE_SWIPED','MESSAGE_EDITED'].forEach(function (name) {
       listen(name, async function (floor) {
         if (runtime.ownEvent(Number(floor))) return;
-        await runtime.reconcile(name);
+        await runtime.reconcile(name, floor);
         return send('message_changed', { floor: floor, event: name, type: currentType() });
       });
     });

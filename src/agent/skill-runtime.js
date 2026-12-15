@@ -7,6 +7,12 @@
   function clone(value) { return value == null ? value : JSON.parse(JSON.stringify(value)); }
   function object(value) { return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; }
   function n(value, min, max, fallback) { return Math.max(min, Math.min(max, Math.trunc(Number(value) || fallback))); }
+  /* 手动和自动任务的试跑都绑定执行时的包内容及入口。 */
+  modules.skillPackageHash = function (item) { return modules.hashText(JSON.stringify(item.files)); };
+  modules.isSkillTrial = function (run, item, hook) {
+    return !!(run && item && run.dryRun && run.name === item.name && run.hook === hook &&
+      run.packageHash === modules.skillPackageHash(item));
+  };
   function createSkillRuntime(deps) {
     var kit = deps.kit, host = deps.env.host, turns = modules.skillTurns, steps = modules.createSkillSteps(deps);
     var listeners = new Map(), waiting = new Map(), marks = new Map(), deposits = new Map(), requests = new Map();
@@ -23,7 +29,12 @@
       return Object.assign({}, defaults, bag && bag.reader_iii && bag.reader_iii.skills || kit.localRead(CONFIG, {}));
     }
     function saveSettings(patch) {
-      var cfg = Object.assign(settings(), patch), ctx = kit.context() || {};
+      var prior = settings(), cfg = Object.assign({}, prior, patch), ctx = kit.context() || {};
+      if (prior.paused && !cfg.paused) cfg.replyEpoch = (prior.replyEpoch || 0) + 1;
+      Object.keys(object(prior.pauses)).forEach(function (name) {
+        if (!prior.pauses[name] || object(cfg.pauses)[name]) return;
+        cfg.replyEpochs = setFlag(cfg.replyEpochs, name, (object(prior.replyEpochs)[name] || 0) + 1);
+      });
       cfg.concurrency = n(cfg.concurrency, 1, 100, 2); cfg.timeoutMs = n(cfg.timeoutMs, 1, 600000, 60000);
       cfg.keepRuns = n(cfg.keepRuns, 1, 1000, 20);
       kit.localWrite(CONFIG, cfg);
@@ -31,6 +42,7 @@
         ctx.extensionSettings.reader_iii = Object.assign({}, ctx.extensionSettings.reader_iii, { skills: cfg });
         if (ctx.saveSettingsDebounced) ctx.saveSettingsDebounced();
       }
+      if (prior.replyEpoch !== cfg.replyEpoch || prior.replyEpochs !== cfg.replyEpochs) resumeBoundaries(cfg);
       if (scheduler) {
         if (cfg.paused) scheduler.cancelWhere(function () { return true; }, 'paused');
         scheduler.pump();
@@ -39,6 +51,25 @@
       return cfg;
     }
     function chatConfig() { return object(kit.readChatValue(CHAT)); }
+    function replyEpoch(cfg, name) {
+      return (cfg.replyEpoch || 0) + '/' + (object(cfg.replyEpochs)[name] || 0);
+    }
+    function replyStart(cfg, name) {
+      var start = modules.replyBoundary(key(), kit.rawChat(), view());
+      start.epoch = replyEpoch(cfg, name);
+      return start;
+    }
+    /* 包或总开关恢复时，其他聊天在下次打开时再确定新的起点，不回放暂停期间的内容。 */
+    function resumeBoundaries(cfg) {
+      var chat = chatConfig(), starts = object(chat.replyStarts), changed = false;
+      Object.keys(starts).forEach(function (name) {
+        if (!object(chat.enabled)[name] || !modules.replyBoundaryMatches(starts[name], key())) return;
+        if (starts[name].epoch === replyEpoch(cfg, name)) return;
+        starts[name] = replyStart(cfg, name);
+        changed = true;
+      });
+      if (changed) kit.writeChatValue(CHAT, chat);
+    }
     function on(event, fn) {
       var group = listeners.get(event) || new Set(); listeners.set(event, group); group.add(fn);
       return function () { group.delete(fn); };
@@ -54,6 +85,8 @@
     function effective(item) {
       var cfg = settings(), name = item.name, card = owner().owner, chat = chatConfig();
       var global = object(cfg.enabled)[name], cardValue = object(object(cfg.cards)[card])[name], chatValue = object(chat.enabled)[name];
+      var start = object(chat.replyStarts)[name];
+      if (start && !modules.replyBoundaryMatches(start, key())) chatValue = null;
       var paused = !!object(cfg.pauses)[name], saved = object(object(cfg.settings)[name]), result = {};
       (item.manifest.settings || []).forEach(function (row) { result[row.key] = row.default; });
       Object.assign(result, saved, object(object(chat.settings)[name]));
@@ -140,6 +173,12 @@
       if (item.code && item.code.enable) { await item.code.enable(level, value); refresh(); return status(name); }
       var cfg = settings(), who = owner(), chat = chatConfig();
       if (level === 'chat') {
+        var catchUp = (item.manifest.hooks || []).some(function (h) {
+          return h.on === 'chat_open' && (h.steps || []).some(function (s) { return s.by === 'reply' && s.catchUp; });
+        });
+        if (catchUp && value && effective(item).levels.chat !== true) {
+          chat.replyStarts = setFlag(chat.replyStarts, name, replyStart(cfg, name));
+        } else if (chat.replyStarts && value == null) chat.replyStarts = setFlag(chat.replyStarts, name, null);
         chat.enabled = setFlag(chat.enabled, name, value);
         await kit.writeChatValue(CHAT, chat);
       } else if (level === 'card') {
@@ -180,6 +219,9 @@
       return status(name);
     }
     function hasHook(on) { return !!(hookMap.get(on) || []).length; }
+    function registered(name, spec) {
+      return (hookMap.get(spec.on) || []).some(function (r) { return r.name === name && r.spec === spec; });
+    }
     function refresh() {
       if (!packages || destroyed) return;
       var all = [], arms = [], nextSlots = new Map(), cfg = settings();
@@ -214,6 +256,10 @@
       });
       appliedSlots.forEach(function (old, full) { if (!nextSlots.has(full) && old.prompt) old.prompt.registerSlot(full, null); });
       appliedSlots = nextSlots;
+      /* 停用和替换包时同时撤下已排队、尚在等确认的旧钩子。手动操作及自管调度不受影响。 */
+      if (scheduler) scheduler.cancelWhere(function (t) {
+        return t.opts.auto && !codeHook(t.name, t.spec.id) && !registered(t.name, t.spec);
+      }, 'disabled');
       if (bus) bus.refresh(all, arms);
       try { if (hasHook('before_prompt')) host.localStorage.setItem(PRELOAD, '1'); else if (!loadingPackages) host.localStorage.removeItem(PRELOAD); } catch (_) {}
       tell('change', {});
@@ -357,7 +403,7 @@
       }
       var cfg = effective(item);
       var ops = { signal: signal, check: check, dryRun: dry, runId: task.id, files: item.files, manifest: item.manifest, stack: opts.stack,
-        anchor: v.anchor, view: v.view, promptChat: detail.chat, ownWrite: originGuard, ownRequest: ownRequest, markOwn: markOwn, inbox: task.inbox,
+        anchor: v.anchor, view: v.view, replyStart: object(chatConfig().replyStarts)[name], promptChat: detail.chat, ownWrite: originGuard, ownRequest: ownRequest, markOwn: markOwn, inbox: task.inbox,
         blocking: task.spec.mode === 'blocking', confirm: function (d) { return confirm(d, name, signal); } };
       check();
       if (!dry) await claim(item, store, ops);
@@ -387,6 +433,7 @@
       var store = p.store, v = p.v, ops = p.ops, ctx = p.ctx, who = p.who;
       var record = { id: task.id, name: name, hook: task.spec.id, on: detail.on, floor: v.floor, anchor: v.anchor, startedAt: Date.now(),
         dryRun: dry, steps: [], writes: [], events: [], status: 'running' };
+      if (dry) record.packageHash = modules.skillPackageHash(item);
       var journal = deps.journal.begin({ title: name + ' · ' + task.spec.id, chat: kit.chatKey() });
       journal.fieldSnapshots = true;
       function log(event) {
@@ -489,16 +536,39 @@
       }
       return result;
     }
+    /* 被明确中止的正文不能在重开时被误作漏收。只保存该版本的短指纹。 */
+    function rememberPartial(floor) {
+      var chat = chatConfig(), starts = object(chat.replyStarts), changed = false;
+      if (!Object.keys(starts).length || !Number.isInteger(floor)) return;
+      var v = view();
+      if (v.role(floor) !== 'assistant') return;
+      var stamp = modules.replyStamp(key(), kit.rawChat()[floor], turns.anchorOf(v, floor));
+      Object.keys(starts).forEach(function (name) {
+        var start = starts[name];
+        if (!modules.replyBoundaryMatches(start, key()) || !object(chat.enabled)[name]) return;
+        if (!start.partial) start.partial = [];
+        if (start.partial.includes(stamp)) return;
+        start.partial.push(stamp);
+        changed = true;
+      });
+      if (changed) kit.writeChatValue(CHAT, chat);
+    }
     async function dispatch(on, detail) {
       var rows = hookMap.get(on);
       if (!rows || !rows.length || origin.has(key())) return;
       detail = Object.assign({ on: on, type: 'normal' }, detail);
-      if (detail.dryRun || detail.auxiliary || detail.partial) return;
+      if (detail.dryRun || detail.auxiliary) return;
+      if (detail.partial) {
+        if (on === 'after_reply') rememberPartial(detail.floor);
+        return;
+      }
       // Skill 自己的模型请求在途时，宿主里冒出来的非正文生成（quiet 等）多半就是它：不再派发，免得自己触发自己。
       if (requests.has(key()) && !modules.isSkillStoryType(detail.type) && on !== 'event' && on !== 'manual') return;
-      var info = chatView(detail), parallel = [];
+      var info = chatView(detail), parallel = [], generation = epoch, chat = key();
       for (var r of ordered(rows)) {
+        if (generation !== epoch || chat !== key()) break;
         var h = r.spec;
+        if (!registered(r.name, h)) continue;
         if (!(h.types ? h.types.includes(detail.type) : modules.isSkillStoryType(detail.type) || on === 'greeting' && detail.type === 'first_message')) continue;
         if (on === 'event' && h.event !== detail.event || on === 'schedule' && (h.intervalMs || 0) !== (detail.intervalMs || 0)) continue;
         // `per` 决定 every 的计数口径。楼层型钩子按可见消息计数，round 只在一轮的首个 AI 回复上计数。
@@ -506,23 +576,30 @@
         if ((h.every || 1) > 1 && (!count || count % h.every)) continue;
         var markKey = key() + '/' + r.name + '/' + h.id, signature;
         if (on === 'after_reply' || on === 'schedule' && !detail.intervalMs) {
-          signature = h.per === 'round' ? String(info.trigger.round) : JSON.stringify(info.anchor);
+          signature = h.per === 'round' ? String(info.trigger.round) :
+            JSON.stringify([info.anchor, modules.replyId(chat, kit.rawChat()[info.floor])]);
           // 同一回合后来的楼（群聊多角色连发）：还在去抖里等着的那一轮换成最新的触发楼层，整回合仍只跑一次。
           if (marks.get(markKey) === signature && !(h.per === 'round' && scheduler.sleeping(r.name, h.id))) continue;
           marks.set(markKey, signature);
         }
-        var promise = run(r.name, h.id, detail.data, { auto: true, detail: detail }).catch((function (row, mark) {
+        var promise = run(r.name, h.id, detail.data, { auto: true, detail: detail }).catch((function (row, mark, signature) {
           return function (e) {
+            if (destroyed || generation !== epoch || chat !== key()) return;
+            if (signature !== undefined && marks.get(mark) === signature) marks.delete(mark);
             // 落盘前发现这一楼在运行途中被改写：这次作废，等改写的一方写完再按新内容排一次。
             if (e && e.name === 'StaleFloorError' && !destroyed) {
-              marks.delete(mark);
-              var again = setTimeout(function () { if (!destroyed) dispatch(on, Object.assign({}, detail, { floor: e.floor })); }, Math.max(300, row.spec.debounceMs || 0));
+              if (e.noReplay) return;
+              var again = setTimeout(function () {
+                if (!destroyed && generation === epoch && chat === key() && registered(row.name, row.spec)) {
+                  dispatch(on, Object.assign({}, detail, { floor: e.floor }));
+                }
+              }, Math.max(300, row.spec.debounceMs || 0));
               if (again && again.unref) again.unref();
               return;
             }
             deps.env.console.warn('[ReaderIII] Skill ' + on, e);
           };
-        })(r, markKey));
+        })(r, markKey, signature));
         if (h.mode === 'background') continue;
         if (h.parallel) parallel.push(promise); else await promise;
       }
@@ -602,12 +679,22 @@
       scheduler.cancelWhere(function () { return true; }, 'chat');
       waiting.forEach(function (w) { w.resolve('deny'); });
       marks.clear(); deposits.clear(); history.clear(); completed.clear(); claims.clear(); ownFloors.clear();
+      resumeBoundaries(settings());
       refresh();
       await dispatch('chat_open', {});
     }
-    async function reconcile(reason) {
+    async function reconcile(reason, floor) {
       if (!hookMap.size) return;
-      var who = owner(), v = view();
+      var who = owner(), v = view(), chat = chatConfig(), starts = object(chat.replyStarts), changed = false;
+      Object.keys(starts).forEach(function (name) {
+        if (!object(chat.enabled)[name]) return;
+        var next = modules.moveReplyBoundary(starts[name], who.key, kit.rawChat(), v, reason, floor);
+        if (next) { starts[name] = next; changed = true; }
+      });
+      if (changed) {
+        await kit.writeChatValue(CHAT, chat);
+        if (key() !== who.key) return;
+      }
       for (var item of packages.list()) {
         if (!item.manifest.anchors || !effective(item).enabled || item.error) continue;
         var policy = item.manifest.anchors.orphan || item.manifest.anchors;
@@ -661,7 +748,7 @@
     bus = modules.createSkillEvents(deps, { dispatch: dispatch, hasHook: hasHook, ownEvent: ownEvent,
       stopBlocking: stopBlocking, changeChat: changeChat, reconcile: reconcile, arm: arm, hold: hold });
     function start() {
-      if (!ready) ready = packages.scan().finally(function () { loadingPackages = false; refresh(); }).then(function () { return dispatch('chat_open', {}); });
+      if (!ready) ready = packages.scan().finally(function () { loadingPackages = false; resumeBoundaries(settings()); refresh(); }).then(function () { return dispatch('chat_open', {}); });
       return ready;
     }
     /* 代码型包可以自带数据视图（可以只给公开投影）。 */

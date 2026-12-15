@@ -1,15 +1,15 @@
 {
   "format": 2,
   "name": "reader-iii",
-  "version": "1.0.0-alpha.2",
+  "version": "1.0.0-alpha.3",
   "hash": "SHA-256（文本使用 UTF-8 与 LF，ZIP 按原始字节）",
   "files": {
     "dist/reader-iii.ext.js": {
-      "sha256": "45ed024656ec3f0657bc80e943434484f009f86fbc56626460b6afe9b130b93c",
-      "bytes": 1990684
+      "sha256": "20980f72f434acbd2f82989d7423ba84982daab0d3f987779552dd7d6cd8c84c",
+      "bytes": 2079656
     },
     "dist/reader-iii-companion.zip": {
-      "sha256": "acd00d912588e9bc1fb38d6332b22386a523afadb50e64da14ff175c96ac262c",
+      "sha256": "c7b40ef576bb047c72420963a3af0f03b428befca3b84c6b2784c4c2598d0548",
       "bytes": 54782
     }
   }

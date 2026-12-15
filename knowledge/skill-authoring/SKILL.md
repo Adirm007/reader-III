@@ -110,6 +110,17 @@ description: 编写、修改与调试 Reader-III Skill 行为包：ws:/skills/<�
 2. **楼层派生用台账 + `anchors`**：做摘要、记忆或按楼层累计状态时，用 `collect`（`select: "unprocessed"`）+ `write`（`mode: "segment"`, `sources`）+ `mark`（或 `set` 的 `anchored: true`），并设 `anchors: "drop"` 或 `"recompute"`，删楼、改楼、Swipe 才能自动对齐。
 3. **如实声明 `permissions`**：凡写入聊天、世界书、变量或调用 `slash`、`script target=page` 的包，都在 `permissions[]` 列出，便于用户审阅与一键生成免问规则。
 4. **控制阻塞开销**：`before_prompt` / `before_generation` 会阻塞正文出字，非必要优先用 `after_reply` 后台预算 + `inject` 存槽位；阻塞钩子善用 `cache: "inputs"` 与 `onTimeout: "release_last"`。
+5. **逐条保存回复正文**。对同一聊天用 `after_reply`、`per: "message"`、`concurrency: "queue"` 和下列步骤。重放不重复追加。另在 `message_changed` 的 `MESSAGE_SWIPED` 或 `MESSAGE_EDITED` 事件使用相同步骤，只更新已有记录。保留历史时使用 `anchors: "keep"`。按回复定位会自动生成标识和来源，省略 `segmentId` 与 `sources`。
+
+```json
+{"id":"save","type":"write","path":"${storage.chat}/log.jsonl","mode":"segment","by":"reply","value":"${trigger.ai}"}
+```
+
+需要重开补记时，在同一包的 `chat_open` 钩子中另放下面这一步。用户明确开启当前聊天后，以启用时的末楼作为起点。补记只保存可见的回复正文，无法定位起点时保留现状。暂停后恢复从新的起点开始。浏览器关闭期间没有执行机会，常驻运行需要相应的后端。
+
+```json
+{"id":"catchup","type":"write","path":"${storage.chat}/log.jsonl","mode":"segment","by":"reply","catchUp":true}
+```
 
 ## 8. 最小行为包示例
 

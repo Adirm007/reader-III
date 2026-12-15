@@ -342,25 +342,33 @@
         }
         var entries = await kit.readWorldbook(segs[0]);
         var names = uniqueNames(entries, entryName, entryId);
-        return page(entries.map(function (entry, index) { return { name: names[index], size: String(entry.content || '').length, note: entryNote(entry) }; }), options);
+        return page(entries.map(function (entry, index) {
+          var row = { name: names[index], size: String(entry.content || '').length, note: entryNote(entry) };
+          if (options && options.identity) row.uid = entry.uid;
+          return row;
+        }), options);
       },
-      read: async function (segs) {
+      read: async function (segs, expected) {
         if (segs.length < 2) return null;
         /* 插件能直接确认书名。原生目录可能尚未刷新，按文件名读取已存在的书。 */
         if (kit.fn('getWorldbookNames') && kit.worldbookNames().indexOf(segs[0]) < 0) return null;
         var found = await locateEntry(segs, true);
-        if (!found || !found.entry) return null;
+        if (!found || !found.entry || expected && expected.uid != null && expected.uid !== found.entry.uid) return null;
         if (!found.meta) return String(found.entry.content || '');
         var meta = modules.clone(found.entry);
         delete meta.content;
         return JSON.stringify(meta, null, 1);
       },
-      write: async function (segs, text) {
+      write: async function (segs, text, verify) {
         if (segs.length < 2) throw new Error('要写到 wb:/<书>/<条目>');
         await kit.prepareWorldbooks();
-        if (kit.worldbookNames().indexOf(segs[0]) < 0) await kit.createWorldbook(segs[0]);
+        if (kit.worldbookNames().indexOf(segs[0]) < 0) {
+          if (verify) verify(null);
+          await kit.createWorldbook(segs[0]);
+        }
         var found = await locateEntry(segs);
         if (!found.entry) {
+          if (verify) verify(null);
           if (found.meta) throw new Error('条目还不存在：先写正文（wb:/<书>/<条目>），再改 .meta.json');
           await kit.addWorldbookEntries(segs[0], [{ name: found.name.replace(/#.*$/, ''), content: text, enabled: true }]);
           return;
@@ -373,6 +381,10 @@
           delete patch.content; delete patch.uid;
         }
         await kit.updateWorldbook(segs[0], function (entries) {
+          if (verify && !found.meta) {
+            var latest = entries.filter(function (item) { return item.name === found.entry.name; });
+            verify(latest.length === 1 && latest[0].uid === uid ? String(latest[0].content || '') : null, uid);
+          }
           return entries.map(function (entry) {
             if (entry.uid !== uid) return entry;
             return found.meta ? Object.assign({}, entry, patch) : Object.assign({}, entry, { content: text });

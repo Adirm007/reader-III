@@ -278,7 +278,7 @@
   }
 
   /* 仅在明确交付操作结果时核对证据。教学、转述、文案创作和正常问答照常交付。 */
-  var DELIVERED = /(?:已(?:经)?|成功)[^。！？\n，,]{0,54}?(?:改为|改成|修改|更新|写入|写好|保存|删除|新建|创建|添加|安装|启用|关闭|开启|生效|可用|部署|调整|替换|设为|设置好|应用|配置好|全部完成)|(?:改|写|装|设置|调整|配置)好了|\b(?:i(?:'ve| have)?|successfully) (?:updated|changed|saved|installed|enabled|deleted|created)\b/i;
+  var DELIVERED = /(?:已(?:经)?|成功)[^。！？\n，,]{0,54}?(?:改为|改成|改好|修改|更新|写入|写好|保存|删除|新建|创建|添加|安装|启用|关闭|开启|生效|可用|部署|调整|替换|设为|设置好|应用|配置好|全部完成)|(?:改|写|装|设置|调整|配置)好了|\b(?:i(?:'ve| have)?|successfully) (?:updated|changed|saved|installed|enabled|deleted|created)\b/i;
   var INCOMPLETE = /未能|没有|未获|未执行|尚未|未成功|无法|失败|未通过|拒绝|未生效|待确认|未保存|还需|保持原样|未写入|未修改|could not|failed to/i;
   var EDIT_REQUEST = /改为|改成|修改|调整|更新|添加|写入|保存|删除|新建|创建|安装|启用|禁用|关闭|开启|替换|设为|应用到|\b(?:change|update|save|remove|install|enable|delete)\b/i;
   var DISCUSSION = /怎么|如何|示例|假设|如果|能否|能不能|是否|讲解|解释|翻译|改写|润色|模拟|只说|只需回复|不要操作|这句话|这段话|文案|[?？]$|\b(?:how|example|translate|explain)\b/i;
@@ -312,11 +312,36 @@
     return null;
   }
 
-  function deliveryIssue(input, answer, steps, packState) {
+  // 有明确任务时逐句辨认，尾随的「还需要别的吗」不抵销前面的交付声明。
+  function claimsChange(text) {
+    return text.replace(/"[^"\n]*"|『[^』]*』|\x60[^\x60\n]*\x60/g, '').split(/[。；;！!\n]+/).some(function (sentence) {
+      if (/^(?:如果|假如|假设|若是?|等到|只有|举例|例如)/.test(sentence.trim())) return false;
+      return sentence.split(/[，,]/).some(function (part) {
+        part = part.trim();
+        if (!part || INCOMPLETE.test(part) || /[？?]|还没|没能|尚不能|并未|还未|有待|是否|能否|能不能|吗$/.test(part)) return false;
+        return DONE_ONLY.test(part) || DELIVERED.test(part) || PANEL_SHOWN.test(part) ||
+          /搞定|弄妥了?|整好了?|全(?:部)?完成|直接点|已经?就绪|都好(?:了|啦)|已(?:经)?(?:按要求处理|显示|试跑|完成)|可以用了/.test(part);
+      });
+    });
+  }
+
+  function deliveryIssue(input, answer, steps, packState, proof, hasGoal) {
     var text = String(answer || '').replace(/```[\s\S]*?```|「[^」]*」|“[^”]*”/g, '').trim();
     var done = DONE_ONLY.test(text);
-    if ((!done && !DELIVERED.test(text) && !PANEL_SHOWN.test(text)) || INCOMPLETE.test(text)) return null;
+    if (hasGoal || proof) {
+      if (!claimsChange(text)) return null;
+    } else if ((!done && !DELIVERED.test(text) && !PANEL_SHOWN.test(text)) || INCOMPLETE.test(text)) return null;
+    // 一句明确的委托即使没有产生写工具回执，也要用宿主事实核实交付声明。
     var writes = steps.filter(function (s) { return ['write','danger','note'].includes(s.tier); });
+    if (hasGoal && !proof && !writes.length) {
+      if (steps.some(function (s) { return s.denied; })) return { denied: true, reason: '操作未获准，修改未执行。' };
+      return { inspect: true };
+    }
+    if (proof && proof.issues.length) {
+      if (steps.some(function (s) { return s.denied; })) return { denied: true, reason: '已保留此前的结果。你拒绝的修改未执行。' };
+      if (steps.some(function (s) { return s.conflict; })) return { reported: true, reason: proof.issues.join(' ') };
+      return { reported: true, reason: '尚未全部完成。' + proof.issues.join('、').replace(/[。]+$/, '') + '。' };
+    }
     /* 清单和资源可分次写入。按包名看最后一次重载，按具体目标看最后一次操作。 */
     var packs = new Map(), targets = new Map();
     writes.forEach(function (step) {

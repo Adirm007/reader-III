@@ -595,6 +595,21 @@
       return toolEnabled(def) ? def : null;
     }
 
+    function outcomeDeps(record, ctx) {
+      return {
+        vfs: vfs, journal: journal, run: record, linkedWorldbooks: kit.linkedWorldbooks,
+        skills: deps.skillRuntime && deps.skillRuntime(), packState: deps.packState,
+        canUse: findTool,
+        decision: function (tool, args) {
+          var def = findTool(tool);
+          return def ? permissions.evaluate(toolAccess(def, args, ctx).request).decision : 'deny';
+        },
+        canRead: function (path) {
+          return permissions.evaluate({ effect: 'read', scope: vfs.scope(path, 'read'), tool: 'read', path: path }).decision === 'allow';
+        }
+      };
+    }
+
     /* 这一步能用的工具：核心工具 + 已打开的工具箱。 */
     function availableTools() {
       var list = coreDeclarations();
@@ -672,6 +687,10 @@
           return report;
         }
         var terms = String(input.query || '').trim().toLowerCase().split(/[\s,，、]+/).filter(Boolean);
+        if (terms.length && !input.offset) {
+          var methods = modules.agentMethods(terms, outcomeDeps(null, ctx));
+          if (methods.length) report.methods = methods;
+        }
         function matches(value) {
           return !terms.length || terms.some(function (term) { return value.toLowerCase().indexOf(term) >= 0; });
         }
@@ -1293,8 +1312,10 @@
           savedTurns = [userTurn, reply];
           /* 这一轮的工作记录跟着收尾（键是上面确认过的这条用户消息）：下一轮原样重放，中断的那一轮也接得上。 */
           job.userTurn = userTurn;
+          if (job.task && !interrupted) job.task.closed = true;
           await saveWork(interrupted ? { interrupted: interrupted, error: result.error } : null);
-          if (!interrupted && !unbound() && memory) memory.consolidate({ automatic: true }).catch(function () { /* 助手回复已保存 */ });
+          /* 本地交付不单独唤起模型。原有记忆整理在下一轮模型对话或手动整理时仍能读到这些消息。 */
+          if (!interrupted && rounds > 0 && !unbound() && memory) memory.consolidate({ automatic: true }).catch(function () { /* 助手回复已保存 */ });
         } finally {
           if (kit.chatKey() === job.key && threadId() === job.thread) emit({ type: 'final', text: result.answer, images: images, videos: videos,
             runId: result.runId, changes: record ? record.changes : 0, turns: savedTurns, interrupted: interrupted || '' });
@@ -1314,6 +1335,7 @@
           messages: sealWork((at >= 0 ? messages.slice(at + 1) : []).map(workMessage)),
           toolsets: Object.assign({}, openSets), at: Date.now()
         };
+        if (job.task) snapshot.task = modules.clone(job.task);
         if (end) snapshot.end = end;
         var thread = job.thread;
         workChain = workChain.then(function () { return workStore.save(thread, snapshot); }).catch(function () { /* 记录存不上不影响运行 */ });
@@ -1451,6 +1473,28 @@
         recallIds = freshRecall.map(function (item) { return item.id; }).filter(Boolean);
         userMessage = { role: 'user', content: withNote(turnNote, input), activeInput: true };
         messages.push(userMessage);
+        /* 模型可见的历史可截短。任务引用只在本对话中核对原话，不把额外内容带给模型。 */
+        var resume = !lite && opts.remember !== false && settings.historyTurns !== 0 && modules.pendingOutcome(input, earlier, works, job);
+        if (resume && journal) {
+          var restored;
+          try {
+            restored = await journal.reopen(resume.saved.runId, job.key, function (path) {
+              checkActive();
+              return outcomeDeps(record).canRead(path) ? vfs.readText(path) : null;
+            }, resume.saved.kind === 'window');
+          } catch (_) { restored = { conflict: true }; }
+          checkActive();
+          if (restored && restored.conflict || !restored && resume.saved.receipt && resume.saved.receipt.hash) {
+            result.unverified = true;
+            result.answer = '上次的内容已被其他操作修改、撤销或暂时无法核实，已保留现状。';
+            await deliver();
+            return result;
+          }
+          if (restored) {
+            record = restored;
+            result.runId = record.id;
+          }
+        }
         emit({ type: 'start', persona: persona.name, recalled: recalled.length, runId: result.runId, protocol: proto.mode });
         await registry.emit('run:start', { input: input, runId: result.runId });
 
@@ -1480,6 +1524,90 @@
         var nudged = false;
         var checkedCapabilityClaim = false;
         var checkedDelivery = false;
+        var outcomeContext = outcomeDeps(record, state.toolCtx);
+        outcomeContext.resume = resume;
+        outcomeContext.unbound = unbound();
+        outcomeContext.latestReply = function () { return modules.latestReply(kit, outcomeContext.canRead); };
+        outcomeContext.lastReplyLog = function (except) {
+          if (opts.remember === false || !settings.historyTurns) return null;
+          for (var i = earlier.length - 1; i >= 0; i--) {
+            var turn = earlier[i], prior = works[turn.id] && works[turn.id].task;
+            if (turn.role !== 'user' || !prior) continue;
+            var proof = prior.evidence;
+            if (prior.kind !== 'replies' || prior.chat !== job.key || prior.thread !== job.thread || !prior.closed ||
+                !proof || proof.issues.length || !proof.recurring) return null;
+            var source = earlier.find(function (row) { return row.id === prior.source; });
+            if (!source || modules.hashText(source.text) !== prior.sourceHash) return null;
+            return proof.label === except ? proof.previous : proof.label;
+          }
+        };
+        var checkOutcome = lite ? null : modules.createOutcomeCheck(resume ? resume.text : input, outcomeContext);
+        if (checkOutcome && workStore && job.userTurn && opts.remember !== false) {
+          result.task = job.task = modules.beginOutcome(job, result.runId, resume);
+          outcomeContext.task = job.task;
+          job.task.kind = checkOutcome.kind;
+          record.tracking = true;
+          state.onIntent = async function (tool, target, args, original) {
+            record.lastReceipt = null;
+            if (original && typeof original === 'object') original = original.text;
+            job.task.intent = { tool: tool, target: target || args.name, argsHash: modules.hashText(JSON.stringify(args)),
+              beforeHash: typeof original === 'string' ? modules.hashText(original) : undefined };
+            delete job.task.receipt;
+            await saveWork();
+            checkActive();
+          };
+          state.onReceipt = function (step, tool, args) {
+            if (step.denied) job.task.denied = true;
+            job.task.receipt = Object.assign({ ok: step.ok, code: step.code }, record.lastReceipt);
+            if (step.ok && checkOutcome.receipt) checkOutcome.receipt(tool, args);
+            saveWork();
+          };
+        }
+        function reportOutcome(proof) {
+          checkActive();
+          result.outcome = proof;
+          if (job.task) job.task.evidence = modules.clone(proof);
+          emit(Object.assign({ type: 'outcome' }, proof));
+        }
+        async function applyOutcome(fix) {
+          checkActive();
+          var spec = findTool(fix.name);
+          var normalized = spec && protocol.coerce(spec, fix.args);
+          if (!normalized || normalized.error) return null;
+          var id = 'outcome-' + rounds + '-' + steps.length;
+          var patched = await execute(spec, normalized.args, id, state, fix);
+          steps.push(patched.step);
+          if (patched.step.ok && usedTools.indexOf(spec.name) < 0) usedTools.push(spec.name);
+          return patched.step;
+        }
+        if (checkOutcome) {
+          state.preflight = checkOutcome.preflight;
+          var satisfied;
+          try { satisfied = checkOutcome.start && await checkOutcome.start(); } catch (_) { /* 不可读时继续走原工具路径 */ }
+          checkActive();
+          if (resume && !satisfied && (resume.saved.intent || resume.saved.base || resume.saved.evidence)) {
+            var unavailable = '暂时无法核实上次任务的目标，已保留现状。';
+            satisfied = { proof: { issues: [unavailable] }, answer: unavailable };
+          }
+          if (satisfied) {
+            if (satisfied.local) {
+              emit({ type: 'route', route: satisfied.route });
+              await checkOutcome([], applyOutcome, reportOutcome);
+              checkActive();
+              if (result.outcome.issues.length) {
+                result.unverified = true;
+                result.answer = (steps.some(function (s) { return s.denied; }) ? '修改未获准。' : '尚未全部完成。') + result.outcome.issues.join('、') + '。';
+              } else result.answer = checkOutcome.summary(result.outcome);
+            } else {
+              reportOutcome(satisfied.proof);
+              if (satisfied.proof.issues.length) result.unverified = true;
+              result.answer = satisfied.answer;
+            }
+            result.protocol = proto.mode;
+            await deliver();
+            return result;
+          }
+        }
         var promptedAfterPlan = false;
         var stallNote = false;
         var roundLimit = job.initialRounds;
@@ -1570,12 +1698,22 @@
               if (settings.contextStrategy === 'handoff' && deps.history.handoff) {
                 await deps.history.handoff({ fromId: job.thread, summary: summary, input: input,
                   inputId: job.userTurn ? job.userTurn.id : '', users: storedUsers(priorUsers) });
+                /* 交接成功后旧对话只回放记录，续接权随这条用户消息迁往新对话。 */
+                if (job.task) {
+                  job.task.closed = true;
+                  await saveWork();
+                  delete job.task.closed;
+                }
                 job.thread = threadId();
                 resetThreadState();
                 messages[0].content = buildSystem(persona, plot, lite, proto.mode, systemPrompt);
                 emit({ type: 'handoff', summary: summary, threadId: job.thread });
                 /* 新对话里先存下用户这句（这一轮的工作记录挂在它上面）；存不上的照旧在收尾时连同回复一起写。 */
                 var handTurn = { id: turnId(), role: 'user', text: input, at: Date.now() };
+                if (job.task) {
+                  job.task.thread = job.thread;
+                  job.task.source = handTurn.id;
+                }
                 job.userTurn = null;
                 try {
                   if (await updateHistory(function (latest) {
@@ -1698,10 +1836,30 @@
           if (turn.videos && turn.videos.length) videos = videos.concat(turn.videos);
           if (!turn.calls.length && !turn.truncated) {
             var said = turn.prose || String(turn.text || '').trim();
-            var issue = protocol.deliveryIssue(input, said, steps, deps.packState);
+            if (checkOutcome && result.outcome) {
+              await checkOutcome.verify(result.outcome, reportOutcome);
+              checkActive();
+              if (checkOutcome.answer) said = checkOutcome.answer(result.outcome, said);
+            }
+            var issue = protocol.deliveryIssue(input, said, steps, deps.packState, result.outcome, !!checkOutcome);
+            var pendingProof = null;
+            if (issue && issue.inspect) {
+              // 仅核对，不因模型口头声明代替它写入。纠正后必须重新取证。
+              pendingProof = await checkOutcome.verify();
+              checkActive();
+              if (pendingProof.issues.length) {
+                var gap = pendingProof.issues.join('、');
+                var lead = pendingProof.blocked || gap.includes('尚未核实') ? '' : '修改尚未核实。';
+                issue = { reported: pendingProof.blocked, reason: lead + gap + (/[。？！]$/.test(gap) ? '' : '。') };
+              } else {
+                reportOutcome(pendingProof);
+                if (checkOutcome.answer) said = checkOutcome.answer(pendingProof, said);
+                issue = null;
+              }
+            }
             if (issue) {
               /* 最多一次纠偏。拒绝已经是最终决定，直接报告。错误草稿不进入历史或下一轮提示。 */
-              if (!forced && !checkedDelivery && !issue.denied) {
+              if (!forced && !checkedDelivery && !issue.denied && !issue.reported) {
                 checkedDelivery = true;
                 var correction = '（本轮执行记录：' + issue.reason + (issue.hint ? ' ' + issue.hint : '') + ' 以用户原要求为准，核对当前状态，补齐可执行的步骤，按实际结果交付。）';
                 var prior = messages[messages.length - 1];
@@ -1713,6 +1871,7 @@
                 emit({ type: 'nudge', reason: 'delivery' });
                 continue;
               }
+              if (pendingProof) reportOutcome(pendingProof);
               result.unverified = true;
               answer = issue.reason;
               break;
@@ -1824,6 +1983,11 @@
             settle(call, status, body);
           }
           var tail = '';
+          var outcomeNote = '';
+          if (checkOutcome) {
+            outcomeNote = await checkOutcome(steps.slice(batchStart), applyOutcome, reportOutcome);
+            checkActive();
+          }
           var batch = steps.slice(batchStart);
           var idleBatch = batch.every(function (item) { return !item.ok || item.reused || item.partial; })
             ? JSON.stringify(batch.map(function (item) { return [item.name, item.args, item.summary]; })) : '';
@@ -1846,6 +2010,7 @@
             return item.name + (target ? ' ' + shorten(target, 400) : '') + (item.partial ? ' [部分结果]' : item.ok ? ' [成功]' : ' [未完成]');
           }).join('\n') || '工具块未写完，没有执行。', 1600);
           callMessage.assistantProse = turn.prose;
+          if (outcomeNote) tail = outcomeNote + (tail ? '\n' + tail : '');
           if (native) {
             /* 原生调用下，附带的说明并进最后一条工具结果里：assistant 的调用后面必须紧跟对应的 tool 消息。 */
             if (tail && lastTool) lastTool.content += '\n\n' + tail;
@@ -1905,11 +2070,11 @@
       var report = await journal.undo(runId, {
         chat: chat,
         read: function (path) { checkChat(); return vfs.readText(path); },
-        restore: async function (path, before) {
+        restore: async function (path, before, expected) {
           checkChat();
           if (before === null || before === undefined) {
             try { await vfs.remove(path, null, checkChat); } catch (error) { if (!/没有这个文件/.test(String(error && error.message))) throw error; }
-          } else await vfs.write(path, before, null, checkChat);
+          } else await vfs.write(path, before, null, checkChat, expected);
         }
       }, options);
       emitChange('undo');

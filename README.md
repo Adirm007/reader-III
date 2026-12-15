@@ -2,7 +2,7 @@
 
 **Reader-III** 是从 Reader-II 拆出来的纯工具版酒馆扩展，适用于 SillyTavern（含 TauriTavern）。它只保留夜梦助手、分卷导演、Skill 与三套界面主题，不在正文里放读者。
 
-当前版本 **1.0.0-alpha.2**（预览版）。许可协议见 [LICENSE](LICENSE)。
+当前版本 **1.0.0-alpha.3**（预览版）。许可协议见 [LICENSE](LICENSE)。
 
 ## 概述
 
@@ -70,6 +70,8 @@ https://github.com/Adirm007/reader-III
 直接说「把窗口标题改成旧港手记，输入字号改成 18 像素。加一个记航线按钮，点一下只填入草稿，保留原有按钮。」修改后立即生效，也能按轮撤销。
 
 也可以说「给这个聊天做个已读面板，点一次就记下已读。试跑后启用并显示面板，把正式点击留给我。」可以把重复的固定动作做成行为包，点击后直接在本地运行。需要生成文案、分析内容的步骤才调用相应模型。详见[用对话调整助手](docs/用户操作说明.md#用对话调整助手)。
+
+想把回复自动记下来，可以说「以后每条回复记一次航线。」当前聊天的「航线记录」会保存每条可见回复的正文。说「暂停航线记录。」可保留历史并停止自动记录。一次记录、手动按钮和中断后继续的例子见[任务验收与续做](docs/夜梦助手-任务验收与续做.md)。
 
 ### 3. 酒馆资料查改、排错与制卡
 - **可操作的酒馆内容**：经授权后，夜梦可查看、检索与修改当前聊天正文、角色卡（当前卡及全部卡）、世界书、正则、酒馆助手脚本、预设、各类变量以及页面报错，适合排查卡不渲染、变量不更新、美化失效，或协助编写与修改角色卡和世界书。
@@ -188,7 +190,8 @@ https://github.com/Adirm007/reader-III
 node build.mjs              # 只用 Node 标准库：生成 dist/reader-iii.ext.js、伴侣 ZIP 与发布清单
 node build.mjs --check      # 只检查，不写 dist/
 node --test tests/*.test.mjs
-node tools/agent-eval.mjs --list  # 查看五项模型验收任务
+node tools/agent-eval.mjs --list  # 查看十项任务，默认运行其中五项
+node tools/agent-eval.mjs --offline --cases all --protocol both  # 在独立宿主离线回放两种协议
 node tools/smoke/run.mjs    # 无头 Chrome 冒烟（读 dist/，先构建）
 ```
 

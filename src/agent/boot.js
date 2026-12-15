@@ -94,6 +94,7 @@
     agent = modules.createAgent(env, llm, kit, memory, {
       history: history, registry: registry, vfs: vfs, journal: journal, connectors: connectors, settingsIo: settingsIo, apiTier: legacy.apiTier,
       requestMoreRounds: function (request) { return ui ? ui.requestMoreRounds(request) : 0; },
+      skillRuntime: function () { return runtime; },
       packState: function (name) {
         var status = runtime && runtime.status(name);
         return status ? { enabled: status.enabled, panel: panelState(name) } : null;

@@ -119,6 +119,12 @@
         var options = {collect:['select','trigger last range since_marker unprocessed all'], write:['mode','replace append jsonl json_merge segment'], patch_message:['op','append prepend replace upsert_block remove_block'],
           script:['target','sandbox page'], rewrite_prompt:['op','hide replace insert'], worldbook:['policy','preview auto off none']};
         if (options[r.type]) { var opt=options[r.type]; choice(r[opt[0]],opt[1].split(' '),at+'.'+opt[0]); }
+        if (r.type === 'write' && (r.by !== undefined || r.catchUp !== undefined)) {
+          if (r.mode !== 'segment' || r.by !== 'reply') err(at+'.by','逐条记录需要 mode=segment 和 by=reply');
+          if (r.segmentId !== undefined || r.sources !== undefined) err(at+'.by','按回复定位时由宿主确定来源与记录标识');
+          bool(r.catchUp,at+'.catchUp');
+          if (r.catchUp && (r.text != null || r.value != null || r.content != null)) err(at+'.catchUp','补记直接使用回复正文');
+        }
         if (r.type === 'script' && !r.code && !r.file) err(at+'.file','缺少代码或文件');
         if (r.file && r.type === 'script' && (!validFile(r.file) || !r.file.startsWith('scripts/'))) err(at+'.file','无效脚本路径');
         if (r.type === 'llm' || r.type === 'agent') {
